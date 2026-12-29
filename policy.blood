@@ -1,0 +1,77 @@
+namespace blood_risk
+
+/// Sliding-window velocity limit enforcing both transaction count and cumulative minor-unit volume
+/// over the half-open trailing window `(now_unix - window_secs, now_unix]`.
+///
+/// An event recorded at `ts` expires once `ts + window_secs <= now_unix` (checked without underflow
+/// or overflow).
+@derive(Copy, Eq, Hash, Show)
+pub struct VelocityWindow {
+    pub window_secs: u64
+    pub max_count: u64
+    pub max_volume_minor: u64
+}
+
+/// Immutable fail-closed risk policy enforced by [`RiskEngine`].
+///
+/// - `min_amount_minor` / `max_amount_minor`: inclusive bounds for positive request amounts
+///   (`0` always triggers `RiskReason.ZeroAmount`).
+/// - `max_net_exposure_minor`: maximum allowed absolute signed net exposure `|exposure + signed_delta|`
+///   per `(account_id, instrument_id)`.
+/// - `windows`: zero or more sliding-window velocity caps evaluated simultaneously per `account_id`.
+/// - `blocked_accounts` / `blocked_countries`: blocklists checked on every request without short-circuiting.
+/// - `allowed_currencies`: fail-closed allowlist (an empty allowlist declines every currency).
+@derive(Eq, Show)
+pub struct RiskPolicy {
+    pub min_amount_minor: u64
+    pub max_amount_minor: u64
+    pub max_net_exposure_minor: u64
+    pub windows: Vec<VelocityWindow>
+    pub blocked_accounts: Vec<u64>
+    pub blocked_countries: Vec<str>
+    pub allowed_currencies: Vec<str>
+}
+
+/// Deterministic failure reason emitted when a risk check is declined.
+@derive(Copy, Eq, Hash, Show)
+pub enum RiskReason {
+    ZeroAmount
+    BelowMinAmount
+    ExceedsMaxAmount
+    BlockedAccount
+    BlockedCountry
+    CurrencyNotAllowed
+    VelocityCountExceeded
+    VelocityVolumeExceeded
+    NetExposureExceeded
+    NonMonotonicTimestamp
+    Overflow
+}
+
+/// Outcome of a risk evaluation.
+///
+/// When declined, `reasons` contains every triggered `RiskReason` in deterministic canonical order
+/// without duplicates.
+@derive(Eq, Show)
+pub enum RiskDecision {
+    Approved
+    Declined { reasons: Vec<RiskReason> }
+}
+
+/// Returns `true` when the decision is `RiskDecision.Approved`.
+pub fn RiskDecision.is_approved(d: RiskDecision) -> bool {
+    d is .Approved
+}
+
+/// Returns `true` when the decision is `RiskDecision.Declined`.
+pub fn RiskDecision.is_declined(d: RiskDecision) -> bool {
+    d is .Declined { .. }
+}
+
+/// Returns `true` when the decision is `Declined` and contains `reason`.
+pub fn RiskDecision.has_reason(d: RiskDecision, reason: RiskReason) -> bool {
+    match d {
+        .Approved => false
+        .Declined { reasons } => reasons.contains(reason)
+    }
+}

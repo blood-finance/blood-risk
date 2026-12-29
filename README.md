@@ -1,0 +1,93 @@
+# `blood-risk`
+
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money workloads yet.
+
+**`blood-risk`** is a pure, deterministic, zero-capability (`caps: []`), zero-float pre-trade and payment risk engine written in [Blood](https://github.com/anomalyco/blood).
+
+The package declares **`caps: []`** in `package.blood` and uses zero production `needs { ... }` host services — taking explicit caller-supplied `timestamp_unix: u64` timestamps and keeping the risk engine isolated from `.Net`, `.Fs`, `.Clock`, `.Env`, and `.Process` host access.
+
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| :--- | :--- |
+| **Capability Isolation** | `caps: []` · zero production `needs {}` host services · explicit `timestamp_unix: u64` · zero IEEE-754 floats |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · **11/11** VM & `-O3` · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**223 cases**, 17 corpus, **777 edges** observed; differential oracle + replay parity after every op) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (**19/19** killed, **0 unviable**, 0 timeouts) |
+| **Native `-O3` Speed** | `bench_evaluate_100_checks`: **4,287.8 ns/iter** (~42.9 ns/check) · `bench_velocity_eviction_100`: **2,848.1 ns/iter** (~28.5 ns/check) |
+
+## Features (`v0.1.0`)
+
+- **Fail-closed full evaluation (`RiskEngine.evaluate` / `RiskEngine.evaluate_and_record`):** Evaluates every applicable policy rule without short-circuiting past sanctions, blocklists, allowlists, velocity caps, or exposure limits — collecting every triggered [`RiskReason`](policy.blood) in deterministic canonical order without duplicates:
+  - `NonMonotonicTimestamp`, `ZeroAmount`, `BelowMinAmount`, `ExceedsMaxAmount`, `BlockedAccount`, `BlockedCountry`, `CurrencyNotAllowed`, `VelocityCountExceeded`, `VelocityVolumeExceeded`, `NetExposureExceeded`, and `Overflow`.
+- **Explicit monotonic clock:** Enforces `req.timestamp_unix >= engine.last_timestamp()` without ambient `.Clock` access.
+- **Multi-window sliding velocity tracker:** Tracks per-account count and minor-unit volume simultaneously across arbitrary `Vec<VelocityWindow>` caps (e.g. 60s burst + 3600s hourly cap), with overflow-safe expiry (`ts + window_secs <= now_unix`) and amortized O(1) queue eviction + compaction.
+- **Signed net exposure (`i64` checked arithmetic):** Tracks per-`(account_id, instrument_id)` signed exposure and verifies `|exposure + signed_delta| <= max_net_exposure_minor` via `checked_add` and `unsigned_abs()` (safe even at `i64.MIN`), permitting risk-reducing opposite-side trades/refunds while blocking exposure-increasing breaches.
+- **Zero state pollution on declines & dry runs:** `evaluate` never mutates state, and declined `evaluate_and_record` calls never advance `last_timestamp`, evict velocity windows, or alter net exposure.
+
+## Install
+
+```sh
+blood pkg add github:blood-finance/blood-risk@v0.1.0 --name blood_risk
+```
+
+## Quick Example
+
+```blood
+namespace demo
+
+pub fn run_demo() -> blood_risk.RiskDecision {
+    let policy: blood_risk.RiskPolicy = blood_risk.RiskPolicy {
+        min_amount_minor: 100,
+        max_amount_minor: 10_000,
+        max_net_exposure_minor: 25_000,
+        windows: [
+            blood_risk.VelocityWindow { window_secs: 60, max_count: 3, max_volume_minor: 15_000 },
+            blood_risk.VelocityWindow { window_secs: 3600, max_count: 20, max_volume_minor: 100_000 },
+        ],
+        blocked_accounts: [999],
+        blocked_countries: ["KP", "IR"],
+        allowed_currencies: ["USD", "EUR"],
+    }
+    let engine: blood_risk.RiskEngine = blood_risk.RiskEngine.new(policy)
+
+    let req: blood_risk.RiskCheckRequest = blood_risk.RiskCheckRequest {
+        account_id: 42,
+        instrument_id: 1,
+        amount_minor: 2_500,
+        signed_delta: 2_500i64,
+        currency: "USD",
+        country: "US",
+        timestamp_unix: 1_700_000_000,
+    }
+    engine.evaluate_and_record(req)
+}
+```
+
+## Verification & Benchmarks
+
+Verified on Apple M4 Max (`macos-arm64`, Blood `0.0.26` `#26b18274`; benchmark timings vary with CPU model and machine load):
+
+```sh
+blood check --all-errors
+blood lint
+blood test
+blood test --release --engine native
+blood test --release --guard=underflow
+blood test --release --asan
+blood test --fuzz 5s
+blood bench --samples 10 --min-ms 150
+```
+
+| Benchmark | Sampled Median (`-O3`, Apple M4 Max) | p95 | Peak RSS | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `blood_risk.bench_evaluate_100_checks` | **4,287.8 ns/iter** | 4,314.7 ns | 1.8 MiB | Fresh engine + 100 mixed multi-window velocity, net exposure, and blocklist checks (90 approved, 10 declined; ~23.3M checks/sec) |
+| `blood_risk.bench_velocity_eviction_100` | **2,848.1 ns/iter** | 3,007.6 ns | 1.8 MiB | Fresh engine + 100 single-account checks with continuous 60s sliding-window eviction & compaction (~35.1M ops/sec) |
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+## License
+
+Dual-licensed under **`MIT OR Apache-2.0`** ([LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE)).

@@ -1,0 +1,77 @@
+namespace blood_risk
+
+/// Benchmarks 100 mixed stateful risk evaluations (multi-window velocity + signed net exposure +
+/// blocklist/allowlist checks, mixing approved, risk-reducing, and declined requests).
+pub fn bench_evaluate_100_checks(mut b: std.perf.Bencher) -> u64 {
+    let policy: RiskPolicy = RiskPolicy {
+        min_amount_minor: 100,
+        max_amount_minor: 50_000,
+        max_net_exposure_minor: 200_000,
+        windows: [
+            VelocityWindow { window_secs: 60, max_count: 25, max_volume_minor: 500_000 },
+            VelocityWindow { window_secs: 3600, max_count: 200, max_volume_minor: 2_000_000 },
+        ],
+        blocked_accounts: [999, 1001, 1002],
+        blocked_countries: ["KP", "IR", "SY"],
+        allowed_currencies: ["USD", "EUR", "GBP"],
+    }
+    let total_approved: u64 = 0
+    while b.step() {
+        let engine: RiskEngine = RiskEngine.new(policy)
+        for i in 0..100 {
+            let acct: u64 = if i % 10 == 9 { 999 } else { (i % 5) + 1 }
+            let inst: u64 = (i % 4) + 1
+            let amt: u64 = 500 + (i % 10) * 100
+            let delta: i64 = if i % 3 == 0 { 0i64 - amt.to_i64() } else { amt.to_i64() }
+            let req: RiskCheckRequest = RiskCheckRequest {
+                account_id: acct,
+                instrument_id: inst,
+                amount_minor: amt,
+                signed_delta: delta,
+                currency: "USD",
+                country: "US",
+                timestamp_unix: 10_000 + i * 2,
+            }
+            let _ = engine.evaluate_and_record(req)
+        }
+        assert engine.approved_count() == 90
+        total_approved += engine.approved_count()
+    }
+    total_approved.black_box()
+}
+
+/// Benchmarks 100 sliding-window velocity checks with continuous eviction across a 60s window
+/// on a single high-activity account (triggering ongoing head advancement and compaction).
+pub fn bench_velocity_eviction_100(mut b: std.perf.Bencher) -> u64 {
+    let policy: RiskPolicy = RiskPolicy {
+        min_amount_minor: 1,
+        max_amount_minor: 10_000,
+        max_net_exposure_minor: 1_000_000,
+        windows: [VelocityWindow { window_secs: 60, max_count: 15, max_volume_minor: 50_000 }],
+        blocked_accounts: [],
+        blocked_countries: [],
+        allowed_currencies: ["USD"],
+    }
+    let total_approved: u64 = 0
+    while b.step() {
+        let engine: RiskEngine = RiskEngine.new(policy)
+        for i in 0..100 {
+            let delta: i64 = if i % 2 == 0 { 1_000i64 } else { -1_000i64 }
+            let req: RiskCheckRequest = RiskCheckRequest {
+                account_id: 1,
+                instrument_id: 1,
+                amount_minor: 1_000,
+                signed_delta: delta,
+                currency: "USD",
+                country: "US",
+                timestamp_unix: 1_000 + i * 5,
+            }
+            let d: RiskDecision = engine.evaluate_and_record(req)
+            assert d.is_approved()
+        }
+        assert engine.approved_count() == 100
+        assert engine.retained_velocity_events(1) == 12
+        total_approved += engine.approved_count()
+    }
+    total_approved.black_box()
+}

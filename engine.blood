@@ -1,0 +1,373 @@
+namespace blood_risk
+
+/// Composite key identifying an account's signed net exposure for a single instrument.
+@derive(Copy, Eq, Hash, Show)
+pub struct ExposureKey {
+    pub account_id: u64
+    pub instrument_id: u64
+}
+
+/// Single deterministic risk check request evaluated against [`RiskEngine`].
+///
+/// All monetary values are integer minor units (zero IEEE-754 floats):
+/// - `amount_minor`: unsigned transaction size checked against min/max limits and velocity volume caps.
+/// - `signed_delta`: signed exposure delta (`i64`) added to the account's current net exposure for
+///   `instrument_id` (opposite-sign trades or refunds reduce absolute net exposure).
+/// - `timestamp_unix`: explicit caller-supplied Unix timestamp in seconds (must be monotonically
+///   non-decreasing across recorded events).
+@derive(Eq, Show)
+pub struct RiskCheckRequest {
+    pub account_id: u64
+    pub instrument_id: u64
+    pub amount_minor: u64
+    pub signed_delta: i64
+    pub currency: str
+    pub country: str
+    pub timestamp_unix: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct VelocityEvent {
+    timestamp_unix: u64
+    amount_minor: u64
+}
+
+priv struct AccountVelocity {
+    events: Vec<VelocityEvent>
+    head: u64
+}
+
+priv struct EvalOutcome {
+    decision: RiskDecision
+    next_exposure: i64
+}
+
+/// Deterministic, zero-capability (`caps: []`), zero-float stateful pre-trade & payment risk engine.
+///
+/// Guarantees:
+/// - Explicit caller-supplied `timestamp_unix` (no ambient clock) with monotonic non-decreasing enforcement.
+/// - Fail-closed full evaluation: every applicable rule is checked and all triggered [`RiskReason`]s are
+///   collected in deterministic canonical order without short-circuiting past sanctions or cap checks.
+/// - Sliding-window velocity tracking per `account_id` with exact `ts + window_secs <= now_unix` eviction.
+/// - Checked signed `i64` net exposure tracking per `(account_id, instrument_id)` using `unsigned_abs()`.
+/// - Atomic state isolation: declined requests never advance `last_timestamp`, mutate velocity windows,
+///   or alter net exposure.
+pub struct RiskEngine {
+    priv min_amount_minor: u64
+    priv max_amount_minor: u64
+    priv max_net_exposure_minor: u64
+    priv windows: Vec<VelocityWindow>
+    priv max_window_secs: u64
+    priv blocked_accounts: Set<u64>
+    priv blocked_countries: Set<str>
+    priv allowed_currencies: Set<str>
+    priv last_timestamp: u64
+    priv account_index: Map<u64, u64>
+    priv account_velocities: Vec<AccountVelocity>
+    priv exposures: Map<ExposureKey, i64>
+    priv approved_count: u64
+}
+
+/// Returns `true` when an event at `event_ts` has expired for a window of `window_secs` at `now_unix`,
+/// defined as `event_ts + window_secs <= now_unix` without integer overflow or underflow.
+priv fn is_expired(event_ts: u64, window_secs: u64, now_unix: u64) -> bool {
+    let expiry: Result<u64, std.Overflow> = try event_ts.checked_add(window_secs)
+    match expiry {
+        .Ok(exp_ts) => exp_ts <= now_unix
+        .Err(_) => false
+    }
+}
+
+/// Constructs a fresh [`RiskEngine`] initialized from `policy` with zero recorded history.
+pub fn RiskEngine.new(policy: RiskPolicy) -> RiskEngine {
+    let windows: Vec<VelocityWindow> = Vec.with_capacity(policy.windows.len())
+    let max_window_secs: u64 = 0
+    for i in 0..policy.windows.len() {
+        let w: VelocityWindow = policy.windows[i]
+        max_window_secs = std.num.max(max_window_secs, w.window_secs)
+        windows.push(w)
+    }
+
+    let blocked_accounts: Set<u64> = Set.new()
+    for i in 0..policy.blocked_accounts.len() {
+        let _ = blocked_accounts.insert(policy.blocked_accounts[i])
+    }
+
+    let blocked_countries: Set<str> = Set.new()
+    for i in 0..policy.blocked_countries.len() {
+        let _ = blocked_countries.insert(policy.blocked_countries[i].clone())
+    }
+
+    let allowed_currencies: Set<str> = Set.new()
+    for i in 0..policy.allowed_currencies.len() {
+        let _ = allowed_currencies.insert(policy.allowed_currencies[i].clone())
+    }
+
+    RiskEngine {
+        min_amount_minor: policy.min_amount_minor,
+        max_amount_minor: policy.max_amount_minor,
+        max_net_exposure_minor: policy.max_net_exposure_minor,
+        windows,
+        max_window_secs,
+        blocked_accounts,
+        blocked_countries,
+        allowed_currencies,
+        last_timestamp: 0,
+        account_index: Map.new(),
+        account_velocities: Vec.new(),
+        exposures: Map.new(),
+        approved_count: 0,
+    }
+}
+
+/// Returns the last recorded monotonic Unix timestamp (`0` before any approved event).
+pub fn RiskEngine.last_timestamp(engine: RiskEngine) -> u64 {
+    engine.last_timestamp
+}
+
+/// Returns the total number of approved events recorded by this engine.
+pub fn RiskEngine.approved_count(engine: RiskEngine) -> u64 {
+    engine.approved_count
+}
+
+/// Returns the current signed net exposure for `(account_id, instrument_id)` (`0` if none recorded).
+pub fn RiskEngine.net_exposure(engine: RiskEngine, account_id: u64, instrument_id: u64) -> i64 {
+    let key: ExposureKey = ExposureKey { account_id, instrument_id }
+    engine.exposures.lookup(key) ?? 0i64
+}
+
+/// Returns the number of currently retained (un-evicted) velocity events stored for `account_id`.
+pub fn RiskEngine.retained_velocity_events(engine: RiskEngine, account_id: u64) -> u64 {
+    let .Some(idx) = engine.account_index.lookup(account_id) else {
+        return 0
+    }
+    engine.account_velocities[idx].events.len() - engine.account_velocities[idx].head
+}
+
+/// Counts active velocity events for `account_id` within `window_secs` as of `now_unix`.
+pub fn RiskEngine.velocity_count(engine: RiskEngine, account_id: u64, window_secs: u64, now_unix: u64) -> u64 {
+    let .Some(idx) = engine.account_index.lookup(account_id) else {
+        return 0
+    }
+    let count: u64 = 0
+    let i: u64 = engine.account_velocities[idx].head
+    let len: u64 = engine.account_velocities[idx].events.len()
+    while i < len {
+        let ev: VelocityEvent = engine.account_velocities[idx].events[i]
+        if !is_expired(ev.timestamp_unix, window_secs, now_unix) {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+/// Computes cumulative active velocity volume for `account_id` within `window_secs` as of `now_unix`.
+/// Uses saturating addition for read-only inspection safety.
+pub fn RiskEngine.velocity_volume(engine: RiskEngine, account_id: u64, window_secs: u64, now_unix: u64) -> u64 {
+    let .Some(idx) = engine.account_index.lookup(account_id) else {
+        return 0
+    }
+    let volume: u64 = 0
+    let i: u64 = engine.account_velocities[idx].head
+    let len: u64 = engine.account_velocities[idx].events.len()
+    while i < len {
+        let ev: VelocityEvent = engine.account_velocities[idx].events[i]
+        if !is_expired(ev.timestamp_unix, window_secs, now_unix) {
+            volume = volume.saturating_add(ev.amount_minor)
+        }
+        i += 1
+    }
+    volume
+}
+
+priv fn evaluate_internal(engine: RiskEngine, req: RiskCheckRequest) -> EvalOutcome {
+    let reasons: Vec<RiskReason> = []
+    let overflow: bool = false
+
+    // 1. Monotonic timestamp check
+    if req.timestamp_unix < engine.last_timestamp {
+        reasons.push(RiskReason.NonMonotonicTimestamp)
+    }
+
+    // 2. Amount bounds (fail-closed: 0 is always rejected; min and max are inclusive)
+    if req.amount_minor == 0 {
+        reasons.push(RiskReason.ZeroAmount)
+    } else if req.amount_minor < engine.min_amount_minor {
+        reasons.push(RiskReason.BelowMinAmount)
+    }
+    if req.amount_minor > engine.max_amount_minor {
+        reasons.push(RiskReason.ExceedsMaxAmount)
+    }
+
+    // 3. Account & country blocklists and currency allowlist (never short-circuited)
+    if engine.blocked_accounts.contains(req.account_id) {
+        reasons.push(RiskReason.BlockedAccount)
+    }
+    if engine.blocked_countries.contains(req.country) {
+        reasons.push(RiskReason.BlockedCountry)
+    }
+    if !engine.allowed_currencies.contains(req.currency) {
+        reasons.push(RiskReason.CurrencyNotAllowed)
+    }
+
+    // 4. Sliding-window velocity checks across all configured windows
+    let vel_count_exceeded: bool = false
+    let vel_volume_exceeded: bool = false
+    let acct_opt: Option<u64> = engine.account_index.lookup(req.account_id)
+    for w_idx in 0..engine.windows.len() {
+        let w: VelocityWindow = engine.windows[w_idx]
+        let active_count: u64 = 0
+        let active_volume: u64 = 0
+        let win_overflow: bool = false
+
+        if acct_opt is .Some(idx) {
+            let i: u64 = engine.account_velocities[idx].head
+            let len: u64 = engine.account_velocities[idx].events.len()
+            while i < len {
+                let ev: VelocityEvent = engine.account_velocities[idx].events[i]
+                if !is_expired(ev.timestamp_unix, w.window_secs, req.timestamp_unix) {
+                    active_count += 1
+                    let sum_res: Result<u64, std.Overflow> = try active_volume.checked_add(ev.amount_minor)
+                    match sum_res {
+                        .Ok(v) => { active_volume = v }
+                        .Err(_) => { win_overflow = true }
+                    }
+                }
+                i += 1
+            }
+        }
+
+        if active_count + 1 > w.max_count {
+            vel_count_exceeded = true
+        }
+        if !win_overflow {
+            let cand_vol: Result<u64, std.Overflow> = try active_volume.checked_add(req.amount_minor)
+            match cand_vol {
+                .Ok(v) => {
+                    if v > w.max_volume_minor {
+                        vel_volume_exceeded = true
+                    }
+                }
+                .Err(_) => { win_overflow = true }
+            }
+        }
+        if win_overflow {
+            overflow = true
+        }
+    }
+    if vel_count_exceeded {
+        reasons.push(RiskReason.VelocityCountExceeded)
+    }
+    if vel_volume_exceeded {
+        reasons.push(RiskReason.VelocityVolumeExceeded)
+    }
+
+    // 5. Checked signed net exposure per (account_id, instrument_id)
+    let exp_key: ExposureKey = ExposureKey {
+        account_id: req.account_id,
+        instrument_id: req.instrument_id,
+    }
+    let current_exp: i64 = engine.exposures.lookup(exp_key) ?? 0i64
+    let next_exp: i64 = current_exp
+    let exp_res: Result<i64, std.Overflow> = try current_exp.checked_add(req.signed_delta)
+    match exp_res {
+        .Ok(val) => {
+            next_exp = val
+            if val.unsigned_abs() > engine.max_net_exposure_minor {
+                reasons.push(RiskReason.NetExposureExceeded)
+            }
+        }
+        .Err(_) => {
+            overflow = true
+        }
+    }
+
+    if overflow {
+        reasons.push(RiskReason.Overflow)
+    }
+
+    if reasons.is_empty() {
+        EvalOutcome {
+            decision: RiskDecision.Approved,
+            next_exposure: next_exp,
+        }
+    } else {
+        EvalOutcome {
+            decision: RiskDecision.Declined { reasons },
+            next_exposure: current_exp,
+        }
+    }
+}
+
+priv fn evict_account_velocity(mut engine: RiskEngine, idx: u64, now_unix: u64) {
+    let len: u64 = engine.account_velocities[idx].events.len()
+    let head: u64 = engine.account_velocities[idx].head
+    while head < len && is_expired(engine.account_velocities[idx].events[head].timestamp_unix, engine.max_window_secs, now_unix) {
+        head += 1
+    }
+    if head == len {
+        engine.account_velocities[idx].events.clear()
+        engine.account_velocities[idx].head = 0
+    } else if head >= 64 && head * 2 >= len {
+        let remaining: u64 = len - head
+        let compacted: Vec<VelocityEvent> = Vec.with_capacity(remaining + 8)
+        let i: u64 = head
+        while i < len {
+            compacted.push(engine.account_velocities[idx].events[i])
+            i += 1
+        }
+        engine.account_velocities[idx].events = compacted
+        engine.account_velocities[idx].head = 0
+    } else {
+        engine.account_velocities[idx].head = head
+    }
+}
+
+/// Evaluates `req` against every policy rule without recording the event or mutating engine state.
+///
+/// Safe to use for read-only dry-run pre-checks. To record approved requests into velocity windows
+/// and net exposure, call [`RiskEngine.evaluate_and_record`].
+pub fn RiskEngine.evaluate(mut engine: RiskEngine, req: RiskCheckRequest) -> RiskDecision {
+    let outcome: EvalOutcome = evaluate_internal(engine, req)
+    outcome.decision
+}
+
+/// Evaluates `req` against every policy rule and, **only if `Approved`**, atomically records:
+/// - monotonic `last_timestamp = req.timestamp_unix`
+/// - evicted + appended sliding-window velocity event for `req.account_id`
+/// - updated signed net exposure for `(req.account_id, req.instrument_id)`
+///
+/// Declined requests never mutate `engine`.
+pub fn RiskEngine.evaluate_and_record(mut engine: RiskEngine, req: RiskCheckRequest) -> RiskDecision {
+    let outcome: EvalOutcome = evaluate_internal(engine, req)
+    if outcome.decision is .Approved {
+        engine.last_timestamp = req.timestamp_unix
+        let exp_key: ExposureKey = ExposureKey {
+            account_id: req.account_id,
+            instrument_id: req.instrument_id,
+        }
+        engine.exposures.insert(exp_key, outcome.next_exposure)
+        if !engine.windows.is_empty() {
+            let ev: VelocityEvent = VelocityEvent {
+                timestamp_unix: req.timestamp_unix,
+                amount_minor: req.amount_minor,
+            }
+            match engine.account_index.lookup(req.account_id) {
+                .Some(idx) => {
+                    evict_account_velocity(mut engine, idx, req.timestamp_unix)
+                    engine.account_velocities[idx].events.push(ev)
+                }
+                .None => {
+                    let new_idx: u64 = engine.account_velocities.len()
+                    let evs: Vec<VelocityEvent> = Vec.with_capacity(8)
+                    evs.push(ev)
+                    engine.account_velocities.push(AccountVelocity { events: evs, head: 0 })
+                    engine.account_index.insert(req.account_id, new_idx)
+                }
+            }
+        }
+        engine.approved_count += 1
+    }
+    outcome.decision
+}

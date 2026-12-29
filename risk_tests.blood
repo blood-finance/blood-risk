@@ -1,0 +1,825 @@
+namespace blood_risk
+
+priv fn standard_policy() -> RiskPolicy {
+    RiskPolicy {
+        min_amount_minor: 100,
+        max_amount_minor: 10_000,
+        max_net_exposure_minor: 25_000,
+        windows: [
+            VelocityWindow { window_secs: 60, max_count: 3, max_volume_minor: 15_000 },
+            VelocityWindow { window_secs: 3600, max_count: 10, max_volume_minor: 50_000 },
+        ],
+        blocked_accounts: [999, 1001],
+        blocked_countries: ["KP", "IR"],
+        allowed_currencies: ["USD", "EUR", "GBP"],
+    }
+}
+
+priv fn make_req(
+    account_id: u64,
+    instrument_id: u64,
+    amount_minor: u64,
+    signed_delta: i64,
+    currency: str,
+    country: str,
+    timestamp_unix: u64,
+) -> RiskCheckRequest {
+    RiskCheckRequest {
+        account_id,
+        instrument_id,
+        amount_minor,
+        signed_delta,
+        currency: currency.clone(),
+        country: country.clone(),
+        timestamp_unix,
+    }
+}
+
+// =============================================================================
+// 1. Amount Bounds & Policy Decision Helpers
+// =============================================================================
+
+test "amount boundary checks: zero, min-1, min, max, max+1" {
+    let policy: RiskPolicy = standard_policy()
+    let engine: RiskEngine = RiskEngine.new(policy)
+
+    // ZeroAmount (distinct from BelowMinAmount)
+    let d_zero: RiskDecision = engine.evaluate_and_record(make_req(1, 10, 0, 0i64, "USD", "US", 1000))
+    assert d_zero == RiskDecision.Declined { reasons: [RiskReason.ZeroAmount] }
+    assert !d_zero.is_approved()
+    assert d_zero.is_declined()
+    assert d_zero.has_reason(RiskReason.ZeroAmount)
+    assert !d_zero.has_reason(RiskReason.BelowMinAmount)
+    assert engine.approved_count() == 0
+    assert engine.last_timestamp() == 0
+
+    // BelowMinAmount at exact boundary min - 1 (99)
+    let d_below: RiskDecision = engine.evaluate_and_record(make_req(1, 10, 99, 99i64, "USD", "US", 1000))
+    assert d_below == RiskDecision.Declined { reasons: [RiskReason.BelowMinAmount] }
+    assert engine.approved_count() == 0
+
+    // Exact min (100) is approved
+    let d_min: RiskDecision = engine.evaluate_and_record(make_req(1, 10, 100, 100i64, "USD", "US", 1000))
+    assert d_min == RiskDecision.Approved
+    assert d_min.is_approved()
+    assert !d_min.is_declined()
+    assert !d_min.has_reason(RiskReason.ZeroAmount)
+    assert engine.approved_count() == 1
+    assert engine.last_timestamp() == 1000
+    assert engine.net_exposure(1, 10) == 100i64
+
+    // Exact max (10_000) is approved
+    let d_max: RiskDecision = engine.evaluate_and_record(make_req(1, 10, 10_000, 10_000i64, "USD", "US", 1001))
+    assert d_max == RiskDecision.Approved
+    assert engine.approved_count() == 2
+    assert engine.net_exposure(1, 10) == 10_100i64
+
+    // ExceedsMaxAmount at exact boundary max + 1 (10_001)
+    let d_above: RiskDecision = engine.evaluate_and_record(make_req(2, 10, 10_001, 10_001i64, "USD", "US", 1002))
+    assert d_above == RiskDecision.Declined { reasons: [RiskReason.ExceedsMaxAmount] }
+    assert engine.approved_count() == 2
+    assert engine.last_timestamp() == 1001
+    assert engine.net_exposure(2, 10) == 0i64
+}
+
+// =============================================================================
+// 2. Sanctions / Blocklists / Currency Allowlist & Full Fail-Closed Collection
+// =============================================================================
+
+test "blocklists, allowlist, monotonic clock, and full fail-closed reason collection" {
+    let policy: RiskPolicy = standard_policy()
+    let engine: RiskEngine = RiskEngine.new(policy)
+
+    // Seed an approved event at t = 5000 so last_timestamp == 5000
+    assert engine.evaluate_and_record(make_req(1, 1, 500, 500i64, "USD", "US", 5000)) == RiskDecision.Approved
+    assert engine.last_timestamp() == 5000
+
+    // Same timestamp (5000 == 5000) is monotonic non-decreasing -> Approved
+    assert engine.evaluate_and_record(make_req(1, 1, 500, 500i64, "EUR", "DE", 5000)) == RiskDecision.Approved
+    assert engine.approved_count() == 2
+
+    // Individual sanctions / allowlist / monotonic rejections
+    assert engine.evaluate_and_record(make_req(999, 1, 500, 500i64, "USD", "US", 5001))
+        == RiskDecision.Declined { reasons: [RiskReason.BlockedAccount] }
+    assert engine.evaluate_and_record(make_req(1, 1, 500, 500i64, "USD", "KP", 5001))
+        == RiskDecision.Declined { reasons: [RiskReason.BlockedCountry] }
+    assert engine.evaluate_and_record(make_req(1, 1, 500, 500i64, "JPY", "US", 5001))
+        == RiskDecision.Declined { reasons: [RiskReason.CurrencyNotAllowed] }
+    assert engine.evaluate_and_record(make_req(1, 1, 500, 500i64, "USD", "US", 4999))
+        == RiskDecision.Declined { reasons: [RiskReason.NonMonotonicTimestamp] }
+
+    // Fail-closed: NEVER short-circuit — collect ALL triggered reasons in deterministic order!
+    // Trigger simultaneously:
+    //   NonMonotonicTimestamp (4999 < 5000)
+    //   ExceedsMaxAmount (20_000 > 10_000)
+    //   BlockedAccount (1001)
+    //   BlockedCountry ("IR")
+    //   CurrencyNotAllowed ("BTC")
+    //   VelocityVolumeExceeded (20_000 > 15_000)
+    //   NetExposureExceeded (|30_000| > 25_000)
+    let multi: RiskDecision = engine.evaluate_and_record(make_req(1001, 1, 20_000, 30_000i64, "BTC", "IR", 4999))
+    assert multi == RiskDecision.Declined {
+        reasons: [
+            RiskReason.NonMonotonicTimestamp,
+            RiskReason.ExceedsMaxAmount,
+            RiskReason.BlockedAccount,
+            RiskReason.BlockedCountry,
+            RiskReason.CurrencyNotAllowed,
+            RiskReason.VelocityVolumeExceeded,
+            RiskReason.NetExposureExceeded,
+        ],
+    }
+
+    // Empty allowed_currencies fails closed for every currency
+    let empty_allow_policy: RiskPolicy = RiskPolicy {
+        min_amount_minor: 1,
+        max_amount_minor: 1_000,
+        max_net_exposure_minor: 1_000,
+        windows: [],
+        blocked_accounts: [],
+        blocked_countries: [],
+        allowed_currencies: [],
+    }
+    let strict_engine: RiskEngine = RiskEngine.new(empty_allow_policy)
+    assert strict_engine.evaluate_and_record(make_req(1, 1, 10, 10i64, "USD", "US", 10))
+        == RiskDecision.Declined { reasons: [RiskReason.CurrencyNotAllowed] }
+    assert strict_engine.approved_count() == 0
+}
+
+// =============================================================================
+// 3. Exact Sliding-Window Expiry & Velocity Count / Volume Caps
+// =============================================================================
+
+test "sliding-window exact expiry boundary at ts + window_secs == now vs now - 1" {
+    let policy: RiskPolicy = RiskPolicy {
+        min_amount_minor: 1,
+        max_amount_minor: 10_000,
+        max_net_exposure_minor: 1_000_000,
+        windows: [VelocityWindow { window_secs: 60, max_count: 2, max_volume_minor: 1_000 }],
+        blocked_accounts: [],
+        blocked_countries: [],
+        allowed_currencies: ["USD"],
+    }
+    let engine: RiskEngine = RiskEngine.new(policy)
+
+    // Event 1 at t = 100 (amount 600), Event 2 at t = 120 (amount 400) -> exact count=2, volume=1000
+    assert engine.evaluate_and_record(make_req(7, 1, 600, 600i64, "USD", "US", 100)) == RiskDecision.Approved
+    assert engine.evaluate_and_record(make_req(7, 1, 400, 400i64, "USD", "US", 120)) == RiskDecision.Approved
+    assert engine.velocity_count(7, 60, 159) == 2
+    assert engine.velocity_volume(7, 60, 159) == 1_000
+    assert engine.retained_velocity_events(7) == 2
+
+    // At t = 159 (100 + 60 = 160 > 159): Event 1 is STILL ACTIVE!
+    // Request of 1 exceeds both max_count (3 > 2) and max_volume_minor (1001 > 1000).
+    let d_still_active: RiskDecision = engine.evaluate_and_record(make_req(7, 1, 1, 1i64, "USD", "US", 159))
+    assert d_still_active == RiskDecision.Declined {
+        reasons: [RiskReason.VelocityCountExceeded, RiskReason.VelocityVolumeExceeded],
+    }
+
+    // At t = 160 (100 + 60 == 160 <= 160): Event 1 is EXACTLY EXPIRED!
+    // Only Event 2 (amount 400 at t = 120) remains active.
+    assert engine.velocity_count(7, 60, 160) == 1
+    assert engine.velocity_volume(7, 60, 160) == 400
+
+    // Request of 601 at t = 160 fits count (2 <= 2) but exceeds volume (400 + 601 = 1001 > 1000).
+    assert engine.evaluate_and_record(make_req(7, 1, 601, 601i64, "USD", "US", 160))
+        == RiskDecision.Declined { reasons: [RiskReason.VelocityVolumeExceeded] }
+
+    // Request of exact 600 at t = 160 fits count (2 <= 2) and volume (400 + 600 == 1000 <= 1000).
+    assert engine.evaluate_and_record(make_req(7, 1, 600, 600i64, "USD", "US", 160)) == RiskDecision.Approved
+    // Event 1 was evicted on record, so only t=120 and t=160 are retained.
+    assert engine.retained_velocity_events(7) == 2
+
+    // At t = 179 (120 + 60 = 180 > 179): count still 2 -> count exceeded even for small amount
+    // Wait: volume is 400 + 600 = 1000, so amount=1 triggers both count & volume.
+    // Let's check an independent account 8 with zero events first:
+    assert engine.velocity_count(8, 60, 179) == 0
+    assert engine.velocity_volume(8, 60, 179) == 0
+    assert engine.retained_velocity_events(8) == 0
+
+    // Advance to t = 220 (both t=120 and t=160 are expired: 160 + 60 == 220):
+    // Recording a new event triggers full eviction (head == len -> clear) before pushing the new event.
+    assert engine.evaluate_and_record(make_req(7, 1, 1000, 1000i64, "USD", "US", 220)) == RiskDecision.Approved
+    assert engine.retained_velocity_events(7) == 1
+    assert engine.velocity_count(7, 60, 220) == 1
+    assert engine.velocity_volume(7, 60, 220) == 1_000
+}
+
+test "velocity count-only vs volume-only decline and zero-cap fail-closed" {
+    let policy: RiskPolicy = RiskPolicy {
+        min_amount_minor: 1,
+        max_amount_minor: 10_000,
+        max_net_exposure_minor: 1_000_000,
+        windows: [VelocityWindow { window_secs: 60, max_count: 2, max_volume_minor: 10_000 }],
+        blocked_accounts: [],
+        blocked_countries: [],
+        allowed_currencies: ["USD"],
+    }
+    let engine: RiskEngine = RiskEngine.new(policy)
+    assert engine.evaluate_and_record(make_req(1, 1, 10, 10i64, "USD", "US", 100)) == RiskDecision.Approved
+    assert engine.evaluate_and_record(make_req(1, 1, 10, 10i64, "USD", "US", 101)) == RiskDecision.Approved
+    // 3rd request has tiny volume (30 <= 10_000) -> ONLY VelocityCountExceeded
+    assert engine.evaluate_and_record(make_req(1, 1, 10, 10i64, "USD", "US", 102))
+        == RiskDecision.Declined { reasons: [RiskReason.VelocityCountExceeded] }
+
+    // Zero max_count window fails closed immediately
+    let zero_cap_policy: RiskPolicy = RiskPolicy {
+        min_amount_minor: 1,
+        max_amount_minor: 1_000,
+        max_net_exposure_minor: 1_000,
+        windows: [VelocityWindow { window_secs: 60, max_count: 0, max_volume_minor: 0 }],
+        blocked_accounts: [],
+        blocked_countries: [],
+        allowed_currencies: ["USD"],
+    }
+    let z_engine: RiskEngine = RiskEngine.new(zero_cap_policy)
+    assert z_engine.evaluate_and_record(make_req(1, 1, 10, 10i64, "USD", "US", 10))
+        == RiskDecision.Declined {
+            reasons: [RiskReason.VelocityCountExceeded, RiskReason.VelocityVolumeExceeded],
+        }
+}
+
+// =============================================================================
+// 4. Multi-Window Interaction (60s Burst + 3600s Hourly Cap)
+// =============================================================================
+
+test "multi-window interaction: 60s burst expires while 3600s hourly cap retains history" {
+    // Pass windows in DESCENDING order (3600 first, 60 second) to prove max_window_secs selection
+    // does not depend on window slice ordering.
+    let policy_desc: RiskPolicy = RiskPolicy {
+        min_amount_minor: 100,
+        max_amount_minor: 5_000,
+        max_net_exposure_minor: 100_000,
+        windows: [
+            VelocityWindow { window_secs: 3600, max_count: 4, max_volume_minor: 10_000 },
+            VelocityWindow { window_secs: 60, max_count: 2, max_volume_minor: 4_000 },
+        ],
+        blocked_accounts: [],
+        blocked_countries: [],
+        allowed_currencies: ["USD"],
+    }
+    let engine: RiskEngine = RiskEngine.new(policy_desc)
+
+    // Burst 1: 2 trades of 2_000 each at t=1000, t=1010 -> fills 60s burst (2/2, 4_000/4_000)
+    assert engine.evaluate_and_record(make_req(42, 1, 2_000, 2_000i64, "USD", "US", 1000)) == RiskDecision.Approved
+    assert engine.evaluate_and_record(make_req(42, 1, 2_000, 2_000i64, "USD", "US", 1010)) == RiskDecision.Approved
+
+    // At t=1050: 60s burst rejects (hourly still has room)
+    assert engine.evaluate_and_record(make_req(42, 1, 100, 100i64, "USD", "US", 1050))
+        == RiskDecision.Declined {
+            reasons: [RiskReason.VelocityCountExceeded, RiskReason.VelocityVolumeExceeded],
+        }
+
+    // At t=1070: both t=1000 and t=1010 expired from 60s window, BUT MUST remain for 3600s window!
+    assert engine.velocity_count(42, 60, 1070) == 0
+    assert engine.velocity_count(42, 3600, 1070) == 2
+    assert engine.velocity_volume(42, 3600, 1070) == 4_000
+
+    // Burst 2: 2 trades of 2_000 each at t=1070, t=1080 -> hourly is now 4/4, 8_000/10_000
+    assert engine.evaluate_and_record(make_req(42, 1, 2_000, 2_000i64, "USD", "US", 1070)) == RiskDecision.Approved
+    assert engine.evaluate_and_record(make_req(42, 1, 2_000, 2_000i64, "USD", "US", 1080)) == RiskDecision.Approved
+    assert engine.retained_velocity_events(42) == 4
+
+    // At t=1200: 60s window is completely empty, yet 3600s hourly cap rejects count (5 > 4) and volume (8000+2500 > 10000)!
+    assert engine.evaluate_and_record(make_req(42, 1, 2_500, 2_500i64, "USD", "US", 1200))
+        == RiskDecision.Declined {
+            reasons: [RiskReason.VelocityCountExceeded, RiskReason.VelocityVolumeExceeded],
+        }
+
+    // At t=4600 (1000 + 3600 == 4600): first event expires from hourly window -> 3 active (6_000 vol)
+    assert engine.evaluate_and_record(make_req(42, 1, 4_000, -4_000i64, "USD", "US", 4600)) == RiskDecision.Approved
+    assert engine.retained_velocity_events(42) == 4
+    assert engine.velocity_count(42, 3600, 4600) == 4
+    assert engine.velocity_volume(42, 3600, 4600) == 10_000
+
+    // Verify duplicate reasons across multiple violating windows are deduplicated (appear once each)
+    let both_violated: RiskDecision = engine.evaluate(make_req(42, 1, 500, 500i64, "USD", "US", 4601))
+    assert both_violated == RiskDecision.Declined {
+        reasons: [RiskReason.VelocityCountExceeded, RiskReason.VelocityVolumeExceeded],
+    }
+}
+
+// =============================================================================
+// 5. Signed Net Exposure: Risk-Reducing vs Risk-Increasing & Isolation
+// =============================================================================
+
+test "signed net exposure allows risk-reducing opposite-side trades and blocks breaches" {
+    let policy: RiskPolicy = RiskPolicy {
+        min_amount_minor: 1,
+        max_amount_minor: 100_000,
+        max_net_exposure_minor: 1_000,
+        windows: [],
+        blocked_accounts: [],
+        blocked_countries: [],
+        allowed_currencies: ["USD"],
+    }
+    let engine: RiskEngine = RiskEngine.new(policy)
+
+    // Go long +800 on (account 1, instrument 10)
+    assert engine.evaluate_and_record(make_req(1, 10, 800, 800i64, "USD", "US", 10)) == RiskDecision.Approved
+    assert engine.net_exposure(1, 10) == 800i64
+
+    // Risk-increasing +201 -> +1001 > 1000 -> Declined!
+    assert engine.evaluate_and_record(make_req(1, 10, 201, 201i64, "USD", "US", 11))
+        == RiskDecision.Declined { reasons: [RiskReason.NetExposureExceeded] }
+    assert engine.net_exposure(1, 10) == 800i64
+
+    // Exact positive cap +200 -> +1000 <= 1000 -> Approved!
+    assert engine.evaluate_and_record(make_req(1, 10, 200, 200i64, "USD", "US", 12)) == RiskDecision.Approved
+    assert engine.net_exposure(1, 10) == 1_000i64
+
+    // Risk-reducing refund/sell -600 -> +400 (|400| <= 1000) -> Approved!
+    assert engine.evaluate_and_record(make_req(1, 10, 600, -600i64, "USD", "US", 13)) == RiskDecision.Approved
+    assert engine.net_exposure(1, 10) == 400i64
+
+    // Swing from +400 to exact negative cap -1000 via -1400 -> |-1000| == 1000 -> Approved!
+    assert engine.evaluate_and_record(make_req(1, 10, 1_400, -1_400i64, "USD", "US", 14)) == RiskDecision.Approved
+    assert engine.net_exposure(1, 10) == -1_000i64
+
+    // Risk-increasing short -1 -> |-1001| > 1000 -> Declined!
+    assert engine.evaluate_and_record(make_req(1, 10, 1, -1i64, "USD", "US", 15))
+        == RiskDecision.Declined { reasons: [RiskReason.NetExposureExceeded] }
+    assert engine.net_exposure(1, 10) == -1_000i64
+
+    // Risk-reducing buyback +350 -> -650 -> Approved!
+    assert engine.evaluate_and_record(make_req(1, 10, 350, 350i64, "USD", "US", 16)) == RiskDecision.Approved
+    assert engine.net_exposure(1, 10) == -650i64
+
+    // Isolation across instrument_id and account_id:
+    // Same account 1, different instrument 20 starts at 0 -> +1000 Approved
+    assert engine.evaluate_and_record(make_req(1, 20, 1_000, 1_000i64, "USD", "US", 17)) == RiskDecision.Approved
+    assert engine.net_exposure(1, 20) == 1_000i64
+    assert engine.net_exposure(1, 10) == -650i64
+
+    // Different account 2, same instrument 10 starts at 0 -> -1000 Approved
+    assert engine.evaluate_and_record(make_req(2, 10, 1_000, -1_000i64, "USD", "US", 18)) == RiskDecision.Approved
+    assert engine.net_exposure(2, 10) == -1_000i64
+    assert engine.net_exposure(1, 10) == -650i64
+}
+
+// =============================================================================
+// 6. Declined Requests & Dry-Run `evaluate` Leave State Completely Untouched
+// =============================================================================
+
+test "declined requests and dry-run evaluate never pollute velocity windows, exposure, or clock" {
+    let policy: RiskPolicy = standard_policy()
+    let engine: RiskEngine = RiskEngine.new(policy)
+
+    // Dry-run evaluate of an approved request leaves everything untouched
+    let dry_ok: RiskDecision = engine.evaluate(make_req(5, 1, 5_000, 5_000i64, "USD", "US", 1_000))
+    assert dry_ok == RiskDecision.Approved
+    assert engine.approved_count() == 0
+    assert engine.last_timestamp() == 0
+    assert engine.net_exposure(5, 1) == 0i64
+    assert engine.retained_velocity_events(5) == 0
+
+    // Record 2 approved events at t=1000, t=1010
+    assert engine.evaluate_and_record(make_req(5, 1, 5_000, 5_000i64, "USD", "US", 1_000)) == RiskDecision.Approved
+    assert engine.evaluate_and_record(make_req(5, 1, 5_000, 5_000i64, "USD", "US", 1_010)) == RiskDecision.Approved
+
+    // Send a DECLINED request with a far-future timestamp (t = 999_999) and invalid currency:
+    // MUST NOT advance last_timestamp, MUST NOT evict the t=1000/1010 velocity events, MUST NOT alter exposure!
+    let bad_future: RiskDecision = engine.evaluate_and_record(make_req(5, 1, 1_000, -1_000i64, "XXX", "US", 999_999))
+    assert bad_future == RiskDecision.Declined { reasons: [RiskReason.CurrencyNotAllowed] }
+    assert engine.last_timestamp() == 1_010
+    assert engine.approved_count() == 2
+    assert engine.net_exposure(5, 1) == 10_000i64
+    assert engine.retained_velocity_events(5) == 2
+    assert engine.velocity_count(5, 60, 1_020) == 2
+    assert engine.velocity_volume(5, 60, 1_020) == 10_000
+
+    // Subsequent valid request at t = 1_020 is still allowed (monotonic clock stayed at 1_010!)
+    // and still sees the prior 10_000 volume (so 5_001 triggers VelocityVolumeExceeded).
+    assert engine.evaluate_and_record(make_req(5, 1, 5_001, 5_001i64, "USD", "US", 1_020))
+        == RiskDecision.Declined { reasons: [RiskReason.VelocityVolumeExceeded] }
+    assert engine.evaluate_and_record(make_req(5, 1, 5_000, 5_000i64, "USD", "US", 1_020)) == RiskDecision.Approved
+    assert engine.approved_count() == 3
+    assert engine.net_exposure(5, 1) == 15_000i64
+}
+
+// =============================================================================
+// 7. Checked Arithmetic Overflow & Boundary Safety (u64 / i64 / timestamp+window)
+// =============================================================================
+
+test "overflow safety: velocity u64 overflow, exposure i64 overflow, i64.MIN abs, and ts+window overflow" {
+    // 7a. Velocity candidate u64 volume overflow & exposure positive/negative i64 overflow
+    let huge_policy: RiskPolicy = RiskPolicy {
+        min_amount_minor: 1,
+        max_amount_minor: std.u64.MAX,
+        max_net_exposure_minor: std.u64.MAX,
+        windows: [VelocityWindow { window_secs: 60, max_count: 10, max_volume_minor: std.u64.MAX }],
+        blocked_accounts: [],
+        blocked_countries: [],
+        allowed_currencies: ["USD"],
+    }
+    let engine: RiskEngine = RiskEngine.new(huge_policy)
+
+    // Approve near-MAX u64 volume and exact i64.MAX signed exposure
+    assert engine.evaluate_and_record(make_req(1, 1, std.u64.MAX - 10, std.i64.MAX, "USD", "US", 100))
+        == RiskDecision.Approved
+    assert engine.net_exposure(1, 1) == std.i64.MAX
+
+    // Velocity candidate volume overflow (u64.MAX - 10 + 11 -> Overflow) with delta=0
+    assert engine.evaluate_and_record(make_req(1, 1, 11, 0i64, "USD", "US", 105))
+        == RiskDecision.Declined { reasons: [RiskReason.Overflow] }
+
+    // Exposure positive i64 overflow (i64.MAX + 1 -> Overflow) with small amount=1
+    assert engine.evaluate_and_record(make_req(1, 1, 1, 1i64, "USD", "US", 105))
+        == RiskDecision.Declined { reasons: [RiskReason.Overflow] }
+
+    // Both velocity AND exposure overflow simultaneously -> single deduplicated RiskReason.Overflow
+    assert engine.evaluate_and_record(make_req(1, 1, 11, 1i64, "USD", "US", 105))
+        == RiskDecision.Declined { reasons: [RiskReason.Overflow] }
+
+    // Exposure exact i64.MIN via unsigned_abs() never traps, and i64.MIN + (-1) cleanly returns Overflow
+    assert engine.evaluate_and_record(make_req(2, 1, 100, std.i64.MIN, "USD", "US", 110))
+        == RiskDecision.Approved
+    assert engine.net_exposure(2, 1) == std.i64.MIN
+    assert engine.evaluate_and_record(make_req(2, 1, 100, -1i64, "USD", "US", 111))
+        == RiskDecision.Declined { reasons: [RiskReason.Overflow] }
+
+    // 7b. Timestamp + window_secs u64 overflow in is_expired:
+    // Event at ts = u64.MAX - 10 with window_secs = 60 at now = u64.MAX must be treated as NOT expired!
+    let ts_policy: RiskPolicy = RiskPolicy {
+        min_amount_minor: 1,
+        max_amount_minor: 1_000,
+        max_net_exposure_minor: 10_000,
+        windows: [VelocityWindow { window_secs: 60, max_count: 1, max_volume_minor: 1_000 }],
+        blocked_accounts: [],
+        blocked_countries: [],
+        allowed_currencies: ["USD"],
+    }
+    let ts_engine: RiskEngine = RiskEngine.new(ts_policy)
+    let near_max_ts: u64 = std.u64.MAX - 10
+    assert ts_engine.evaluate_and_record(make_req(3, 1, 500, 500i64, "USD", "US", near_max_ts))
+        == RiskDecision.Approved
+    assert ts_engine.velocity_count(3, 60, std.u64.MAX) == 1
+    assert ts_engine.evaluate_and_record(make_req(3, 1, 100, 100i64, "USD", "US", std.u64.MAX))
+        == RiskDecision.Declined { reasons: [RiskReason.VelocityCountExceeded] }
+
+    // 7c. Non-monotonic timestamp causing historical active_volume accumulation overflow (two half-MAX events)
+    let half_plus: u64 = (std.u64.MAX / 2) + 1
+    let nm_policy: RiskPolicy = RiskPolicy {
+        min_amount_minor: 1,
+        max_amount_minor: std.u64.MAX,
+        max_net_exposure_minor: std.u64.MAX,
+        windows: [
+            VelocityWindow { window_secs: 10, max_count: 10, max_volume_minor: std.u64.MAX },
+            VelocityWindow { window_secs: 100, max_count: 10, max_volume_minor: std.u64.MAX },
+        ],
+        blocked_accounts: [],
+        blocked_countries: [],
+        allowed_currencies: ["USD"],
+    }
+    let nm_engine: RiskEngine = RiskEngine.new(nm_policy)
+    assert nm_engine.evaluate_and_record(make_req(4, 1, half_plus, 0i64, "USD", "US", 10)) == RiskDecision.Approved
+    // Move past 100s so event at t=10 expires for 100s too? No, to retain BOTH events in memory,
+    // use a single 10s window where event 1 is retained because another window is 100s:
+    // Actually at t=20 event 1 is still active in 100s window, so use a policy where window 0 is 10s
+    // and only event 1 & event 2 don't overflow in 100s — wait: if both are in 100s, event 2 would overflow 100s!
+    // Instead: approve event 1 (half_plus) at t=10, then at t=15 evaluate non-monotonic? At t=15 only 1 event exists.
+    // What about read-only velocity_volume saturating_add with 2 events that sum to u64.MAX?
+    assert nm_engine.evaluate_and_record(make_req(4, 1, std.u64.MAX - half_plus, 0i64, "USD", "US", 20))
+        == RiskDecision.Approved
+    assert nm_engine.velocity_volume(4, 100, 20) == std.u64.MAX
+    // Next request of 1 at t=20 overflows active_volume + req.amount_minor -> Overflow!
+    assert nm_engine.evaluate_and_record(make_req(4, 1, 1, 0i64, "USD", "US", 20))
+        == RiskDecision.Declined { reasons: [RiskReason.Overflow] }
+    // And non-monotonic at t=5 with amount 1 also triggers BOTH NonMonotonicTimestamp and Overflow!
+    assert nm_engine.evaluate_and_record(make_req(4, 1, 1, 0i64, "USD", "US", 5))
+        == RiskDecision.Declined { reasons: [RiskReason.NonMonotonicTimestamp, RiskReason.Overflow] }
+}
+
+// =============================================================================
+// 8. Sliding-Window Queue Eviction & Exact Compaction Boundaries
+// =============================================================================
+
+test "velocity queue eviction and exact compaction threshold (head >= 64 && head * 2 >= len)" {
+    let policy: RiskPolicy = RiskPolicy {
+        min_amount_minor: 1,
+        max_amount_minor: 1_000,
+        max_net_exposure_minor: 1_000_000,
+        windows: [VelocityWindow { window_secs: 100, max_count: 500, max_volume_minor: 1_000_000 }],
+        blocked_accounts: [],
+        blocked_countries: [],
+        allowed_currencies: ["USD"],
+    }
+
+    // Case A: head == 63 does NOT compact (63 expired + 63 active -> len=126, head=63, then +1 pushed -> len=127)
+    let e_a: RiskEngine = RiskEngine.new(policy)
+    for i in 0..63 {
+        assert e_a.evaluate_and_record(make_req(1, 1, 1, 0i64, "USD", "US", 10 + i)) == RiskDecision.Approved
+    }
+    for i in 0..63 {
+        assert e_a.evaluate_and_record(make_req(1, 1, 1, 0i64, "USD", "US", 100 + i)) == RiskDecision.Approved
+    }
+    // At t = 172: events at 10..72 (63 events, max ts=72 -> 72+100=172 <= 172) are expired; 100..162 (63 events) active.
+    assert e_a.evaluate_and_record(make_req(1, 1, 1, 0i64, "USD", "US", 172)) == RiskDecision.Approved
+    assert e_a.retained_velocity_events(1) == 64
+    assert e_a.account_velocities[0].head == 63
+    assert e_a.account_velocities[0].events.len() == 127
+
+    // Case B: head == 64 with len == 129 (64 * 2 = 128 < 129) does NOT compact!
+    let e_b: RiskEngine = RiskEngine.new(policy)
+    for i in 0..64 {
+        assert e_b.evaluate_and_record(make_req(1, 1, 1, 0i64, "USD", "US", 10 + i)) == RiskDecision.Approved
+    }
+    for i in 0..65 {
+        assert e_b.evaluate_and_record(make_req(1, 1, 1, 0i64, "USD", "US", 100 + i)) == RiskDecision.Approved
+    }
+    // Before eviction: len = 129. At t = 173: 10..73 (64 events) expired -> head=64, 64*2=128 < 129 -> NO compact!
+    assert e_b.evaluate_and_record(make_req(1, 1, 1, 0i64, "USD", "US", 173)) == RiskDecision.Approved
+    assert e_b.retained_velocity_events(1) == 66
+    assert e_b.account_velocities[0].head == 64
+    assert e_b.account_velocities[0].events.len() == 130
+
+    // Case C: head == 64 with len == 128 (64 * 2 == 128 >= 128) DOES compact!
+    let e_c: RiskEngine = RiskEngine.new(policy)
+    for i in 0..64 {
+        assert e_c.evaluate_and_record(make_req(1, 1, 1, 0i64, "USD", "US", 10 + i)) == RiskDecision.Approved
+    }
+    for i in 0..64 {
+        assert e_c.evaluate_and_record(make_req(1, 1, 1, 0i64, "USD", "US", 100 + i)) == RiskDecision.Approved
+    }
+    // Before eviction: len = 128. At t = 173: 10..73 (64 events) expired -> head=64, 64*2==128 -> COMPACTS!
+    assert e_c.evaluate_and_record(make_req(1, 1, 1, 0i64, "USD", "US", 173)) == RiskDecision.Approved
+    assert e_c.retained_velocity_events(1) == 65
+    assert e_c.account_velocities[0].head == 0
+    assert e_c.account_velocities[0].events.len() == 65
+    assert e_c.velocity_count(1, 100, 173) == 65
+    assert e_c.velocity_volume(1, 100, 173) == 65
+}
+
+// =============================================================================
+// 9. Deterministic Replay Parity
+// =============================================================================
+
+test "deterministic replay produces identical decisions and final state" {
+    let policy: RiskPolicy = standard_policy()
+    let e1: RiskEngine = RiskEngine.new(policy)
+    let e2: RiskEngine = RiskEngine.new(policy)
+
+    let reqs: Vec<RiskCheckRequest> = [
+        make_req(1, 10, 4_000, 4_000i64, "USD", "US", 1000),
+        make_req(1, 10, 4_000, 4_000i64, "USD", "US", 1010),
+        make_req(1, 10, 4_000, -4_000i64, "USD", "US", 1020),
+        make_req(1, 10, 4_000, 4_000i64, "USD", "US", 1030), // velocity count + volume decline
+        make_req(999, 10, 500, 500i64, "USD", "KP", 1040),   // blocked account + country
+        make_req(2, 20, 9_000, -9_000i64, "EUR", "DE", 1040),
+        make_req(1, 10, 5_000, -5_000i64, "GBP", "GB", 1080), // 1000,1010,1020 expired from 60s
+        make_req(2, 20, 5_000, -5_000i64, "EUR", "DE", 1070), // non-monotonic
+        make_req(2, 20, 8_000, -8_000i64, "EUR", "DE", 1100), // 1040 expired from 60s at 1100
+    ]
+
+    for i in 0..reqs.len() {
+        let d1: RiskDecision = e1.evaluate_and_record(reqs[i])
+        let d2: RiskDecision = e2.evaluate_and_record(reqs[i])
+        assert d1 == d2
+    }
+
+    assert e1.last_timestamp() == e2.last_timestamp()
+    assert e1.approved_count() == e2.approved_count()
+    assert e1.net_exposure(1, 10) == e2.net_exposure(1, 10)
+    assert e1.net_exposure(2, 20) == e2.net_exposure(2, 20)
+    assert e1.retained_velocity_events(1) == e2.retained_velocity_events(1)
+    assert e1.retained_velocity_events(2) == e2.retained_velocity_events(2)
+    assert e1.approved_count() == 6
+    assert e1.net_exposure(1, 10) == -1_000i64
+    assert e1.net_exposure(2, 20) == -17_000i64
+}
+
+// =============================================================================
+// 10. Seeded Fuzz Test with Independent Reference Oracle
+// =============================================================================
+
+@derive(Copy)
+priv struct OracleEvent {
+    account_id: u64
+    timestamp_unix: u64
+    amount_minor: u64
+}
+
+priv fn pick_currency(v: u64) -> str {
+    match v {
+        0 => "USD"
+        1 => "EUR"
+        2 => "GBP"
+        _ => "JPY"
+    }
+}
+
+priv fn pick_country(v: u64) -> str {
+    match v {
+        0 => "US"
+        1 => "DE"
+        2 => "GB"
+        3 => "KP"
+        _ => "IR"
+    }
+}
+
+priv fn oracle_evaluate(
+    policy: RiskPolicy,
+    last_ts: u64,
+    events: Vec<OracleEvent>,
+    exposures: Map<ExposureKey, i64>,
+    req: RiskCheckRequest,
+) -> RiskDecision {
+    let reasons: Vec<RiskReason> = []
+    let overflow: bool = false
+
+    if req.timestamp_unix < last_ts {
+        reasons.push(RiskReason.NonMonotonicTimestamp)
+    }
+    if req.amount_minor == 0 {
+        reasons.push(RiskReason.ZeroAmount)
+    } else if req.amount_minor < policy.min_amount_minor {
+        reasons.push(RiskReason.BelowMinAmount)
+    }
+    if req.amount_minor > policy.max_amount_minor {
+        reasons.push(RiskReason.ExceedsMaxAmount)
+    }
+    if policy.blocked_accounts.contains(req.account_id) {
+        reasons.push(RiskReason.BlockedAccount)
+    }
+    if policy.blocked_countries.contains(req.country) {
+        reasons.push(RiskReason.BlockedCountry)
+    }
+    if !policy.allowed_currencies.contains(req.currency) {
+        reasons.push(RiskReason.CurrencyNotAllowed)
+    }
+
+    let vel_cnt_bad: bool = false
+    let vel_vol_bad: bool = false
+    for w_i in 0..policy.windows.len() {
+        let w: VelocityWindow = policy.windows[w_i]
+        let cnt: u64 = 0
+        let vol: u64 = 0
+        let w_ovf: bool = false
+        for e_i in 0..events.len() {
+            let ev: OracleEvent = events[e_i]
+            if ev.account_id == req.account_id {
+                let expired: bool = match try ev.timestamp_unix.checked_add(w.window_secs) {
+                    .Ok(exp) => exp <= req.timestamp_unix
+                    .Err(_) => false
+                }
+                if !expired {
+                    cnt += 1
+                    match try vol.checked_add(ev.amount_minor) {
+                        .Ok(v) => { vol = v }
+                        .Err(_) => { w_ovf = true }
+                    }
+                }
+            }
+        }
+        if cnt + 1 > w.max_count {
+            vel_cnt_bad = true
+        }
+        if !w_ovf {
+            match try vol.checked_add(req.amount_minor) {
+                .Ok(v) => {
+                    if v > w.max_volume_minor {
+                        vel_vol_bad = true
+                    }
+                }
+                .Err(_) => { w_ovf = true }
+            }
+        }
+        if w_ovf {
+            overflow = true
+        }
+    }
+    if vel_cnt_bad {
+        reasons.push(RiskReason.VelocityCountExceeded)
+    }
+    if vel_vol_bad {
+        reasons.push(RiskReason.VelocityVolumeExceeded)
+    }
+
+    let key: ExposureKey = ExposureKey {
+        account_id: req.account_id,
+        instrument_id: req.instrument_id,
+    }
+    let cur: i64 = exposures.lookup(key) ?? 0i64
+    match try cur.checked_add(req.signed_delta) {
+        .Ok(next_e) => {
+            if next_e.unsigned_abs() > policy.max_net_exposure_minor {
+                reasons.push(RiskReason.NetExposureExceeded)
+            }
+        }
+        .Err(_) => {
+            overflow = true
+        }
+    }
+
+    if overflow {
+        reasons.push(RiskReason.Overflow)
+    }
+    if reasons.is_empty() {
+        RiskDecision.Approved
+    } else {
+        RiskDecision.Declined { reasons }
+    }
+}
+
+test "seeded fuzz: randomized risk checks match independent oracle and preserve all invariants" (seed: u64, mut t: std.Tape) {
+    let policy: RiskPolicy = RiskPolicy {
+        min_amount_minor: 50,
+        max_amount_minor: 5_000,
+        max_net_exposure_minor: 8_000,
+        windows: [
+            VelocityWindow { window_secs: 30, max_count: 3, max_volume_minor: 6_000 },
+            VelocityWindow { window_secs: 180, max_count: 8, max_volume_minor: 18_000 },
+        ],
+        blocked_accounts: [5],
+        blocked_countries: ["KP", "IR"],
+        allowed_currencies: ["USD", "EUR", "GBP"],
+    }
+
+    let engine: RiskEngine = RiskEngine.new(policy)
+    let replay: RiskEngine = RiskEngine.new(policy)
+    let oracle_events: Vec<OracleEvent> = []
+    let oracle_exposures: Map<ExposureKey, i64> = Map.new()
+    let oracle_last_ts: u64 = 0
+    let clock: u64 = 1_000
+
+    for _ in 0..90 {
+        let acct: u64 = t.pick(6) + 1
+        let inst: u64 = t.pick(3) + 1
+        let amt_mode: u64 = t.pick(12)
+        let amount: u64 = match amt_mode {
+            0 => 0
+            1 => t.pick(49) + 1
+            2 => 5_001 + t.pick(2_000)
+            _ => 50 + t.pick(4_951)
+        }
+        let neg: bool = t.pick(2) == 1
+        let delta_mag: i64 = amount.to_i64()
+        let delta: i64 = if neg { 0i64 - delta_mag } else { delta_mag }
+        let currency: str = pick_currency(t.pick(4))
+        let country: str = pick_country(t.pick(5))
+
+        // Mostly advance clock, occasionally emit a non-monotonic timestamp
+        let ts: u64 = if t.pick(8) == 0 && oracle_last_ts > 0 {
+            oracle_last_ts - 1
+        } else {
+            clock += t.pick(25)
+            clock
+        }
+
+        let req: RiskCheckRequest = make_req(acct, inst, amount, delta, currency, country, ts)
+
+        // Snapshot state before evaluate / evaluate_and_record
+        let ts_before: u64 = engine.last_timestamp()
+        let app_before: u64 = engine.approved_count()
+        let exp_before: i64 = engine.net_exposure(acct, inst)
+        let ret_before: u64 = engine.retained_velocity_events(acct)
+
+        // Dry-run evaluate MUST match oracle and MUST NOT mutate engine
+        let expected: RiskDecision = oracle_evaluate(policy, oracle_last_ts, oracle_events, oracle_exposures, req)
+        let dry: RiskDecision = engine.evaluate(req)
+        assert dry == expected
+        assert engine.last_timestamp() == ts_before
+        assert engine.approved_count() == app_before
+        assert engine.net_exposure(acct, inst) == exp_before
+        assert engine.retained_velocity_events(acct) == ret_before
+
+        // Stateful evaluate_and_record MUST match oracle and replay identically
+        let actual: RiskDecision = engine.evaluate_and_record(req)
+        let actual_replay: RiskDecision = replay.evaluate_and_record(req)
+        assert actual == expected
+        assert actual == actual_replay
+
+        if actual is .Approved {
+            oracle_last_ts = ts
+            let key: ExposureKey = ExposureKey { account_id: acct, instrument_id: inst }
+            let cur_e: i64 = oracle_exposures.lookup(key) ?? 0i64
+            let next_e: i64 = cur_e + delta
+            oracle_exposures.insert(key, next_e)
+            oracle_events.push(OracleEvent {
+                account_id: acct,
+                timestamp_unix: ts,
+                amount_minor: amount,
+            })
+
+            assert engine.last_timestamp() == ts
+            assert engine.approved_count() == app_before + 1
+            assert engine.net_exposure(acct, inst) == next_e
+            assert next_e.unsigned_abs() <= policy.max_net_exposure_minor
+            assert engine.velocity_count(acct, 30, ts) <= 3
+            assert engine.velocity_volume(acct, 30, ts) <= 6_000
+            assert engine.velocity_count(acct, 180, ts) <= 8
+            assert engine.velocity_volume(acct, 180, ts) <= 18_000
+        } else {
+            // Declined requests MUST leave every piece of state untouched
+            assert engine.last_timestamp() == ts_before
+            assert engine.approved_count() == app_before
+            assert engine.net_exposure(acct, inst) == exp_before
+            assert engine.retained_velocity_events(acct) == ret_before
+        }
+    }
+
+    assert engine.last_timestamp() == replay.last_timestamp()
+    assert engine.approved_count() == replay.approved_count()
+    assert seed < std.u64.MAX
+}
