@@ -2,13 +2,13 @@
 
 **A pure, deterministic, zero-capability (`caps: []`), zero-float pre-trade and payment risk engine with sliding velocity windows and signed net-exposure caps in [Blood](https://github.com/anomalyco/blood).**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money workloads yet.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited and not intended for production real-money workloads yet.
 
 Declares **`caps: []`** in `package.blood` and uses zero production `needs { ... }` host services — taking explicit caller-supplied `timestamp_unix: u64` timestamps and keeping the risk engine isolated from `.Net`, `.Fs`, `.Clock`, `.Env`, and `.Process` host access.
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, Apple M4 Max) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · explicit `timestamp_unix: u64` · zero IEEE-754 floats |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · **13/13** VM & `-O3` · `--guard=underflow` · `--asan` |
