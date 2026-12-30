@@ -1,10 +1,10 @@
 # `blood-risk`
 
+**A pure, deterministic, zero-capability (`caps: []`), zero-float pre-trade and payment risk engine with sliding velocity windows and signed net-exposure caps in [Blood](https://github.com/anomalyco/blood).**
+
 > **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money workloads yet.
 
-**`blood-risk`** is a pure, deterministic, zero-capability (`caps: []`), zero-float pre-trade and payment risk engine written in [Blood](https://github.com/anomalyco/blood).
-
-The package declares **`caps: []`** in `package.blood` and uses zero production `needs { ... }` host services — taking explicit caller-supplied `timestamp_unix: u64` timestamps and keeping the risk engine isolated from `.Net`, `.Fs`, `.Clock`, `.Env`, and `.Process` host access.
+Declares **`caps: []`** in `package.blood` and uses zero production `needs { ... }` host services — taking explicit caller-supplied `timestamp_unix: u64` timestamps and keeping the risk engine isolated from `.Net`, `.Fs`, `.Clock`, `.Env`, and `.Process` host access.
 
 ## Verification & Performance Scorecard
 
@@ -65,6 +65,8 @@ pub fn run_demo() -> blood_risk.RiskDecision fails { blood_risk.Error } {
     engine.evaluate_and_record(req)
 }
 ```
+
+> Star `blood-risk` to keep fail-closed sanctions checks, multi-window velocity limits, and signed net-exposure controls handy.
 
 ## Verification & Benchmarks
 
