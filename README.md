@@ -1,10 +1,31 @@
-# `blood-risk`
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img src="assets/banner-dark.svg" alt="blood-risk — Fail-closed sliding-window velocity, signed exposure & ISO-3166 risk evaluator" width="100%" />
+  </picture>
+</div>
 
-**A pure, deterministic, zero-capability (`caps: []`), zero-float pre-trade and payment risk engine with sliding velocity windows and signed net-exposure caps in [Blood](https://github.com/anomalyco/blood).**
+<p align="center">
+  <strong>Fail-closed sliding-window velocity, signed exposure &amp; ISO-3166 risk evaluator.</strong>
+</p>
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited and not intended for production real-money workloads yet.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <img src="https://img.shields.io/badge/caps-none%20%5B%5D-dc2626?style=flat-square" alt="caps: []" />
+  <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-100.00%25-238636?style=flat-square" alt="Mutation kill rate 100.00%" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+</p>
 
-Declares **`caps: []`** in `package.blood` and uses zero production `needs { ... }` host services — taking explicit caller-supplied `timestamp_unix: u64` timestamps and keeping the risk engine isolated from `.Net`, `.Fs`, `.Clock`, `.Env`, and `.Process` host access.
+<p align="center">
+  <a href="#verification--performance-scorecard">Scorecard</a> ·
+  <a href="#install">Quickstart</a> ·
+  <a href="#quick-example">Demo</a> ·
+  <a href="https://github.com/blood-finance">Blood Finance Org</a>
+</p>
+
+> [!WARNING]
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Verification & Performance Scorecard
 
