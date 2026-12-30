@@ -11,15 +11,17 @@ The package declares **`caps: []`** in `package.blood` and uses zero production 
 | Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · explicit `timestamp_unix: u64` · zero IEEE-754 floats |
-| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · **11/11** VM & `-O3` · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**223 cases**, 17 corpus, **777 edges** observed; differential oracle + replay parity after every op) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (**19/19** killed, **0 unviable**, 0 timeouts) |
-| **Native `-O3` Speed** | `bench_evaluate_100_checks`: **4,287.8 ns/iter** (~42.9 ns/check) · `bench_velocity_eviction_100`: **2,848.1 ns/iter** (~28.5 ns/check) |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · **13/13** VM & `-O3` · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**246 cases**, 17 corpus, **852 edges** observed; differential oracle + replay parity after every op) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (**36/36** killed, **0 unviable**, 0 timeouts) |
+| **Native `-O3` Speed** | `bench_evaluate_100_checks`: **4,381.1 ns/iter** (~43.8 ns/check) · `bench_velocity_eviction_100`: **2,994.1 ns/iter** (~29.9 ns/check) |
 
 ## Features (`v0.1.0`)
 
+- **Fail-closed policy validation (`validate_policy` / `RiskEngine.new`):** Rejects degenerate policies at construction time (`fails { Error }`), including inverted amount bounds (`min_amount_minor > max_amount_minor`), zero-valued velocity windows (`window_secs == 0`, `max_count == 0`, or `max_volume_minor == 0`), and non-canonical `blocked_countries` entries.
+- **Strict ISO-3166-1 alpha-2 country validation (`is_valid_country_code`):** Requires exactly 2 uppercase ASCII letters (`'A'..='Z'`) in both `policy.blocked_countries` and `req.country`. Lowercase, whitespace-padded, empty, or malformed country codes fail closed with `RiskReason.InvalidCountryCode` and can never bypass country sanctions.
 - **Fail-closed full evaluation (`RiskEngine.evaluate` / `RiskEngine.evaluate_and_record`):** Evaluates every applicable policy rule without short-circuiting past sanctions, blocklists, allowlists, velocity caps, or exposure limits — collecting every triggered [`RiskReason`](policy.blood) in deterministic canonical order without duplicates:
-  - `NonMonotonicTimestamp`, `ZeroAmount`, `BelowMinAmount`, `ExceedsMaxAmount`, `BlockedAccount`, `BlockedCountry`, `CurrencyNotAllowed`, `VelocityCountExceeded`, `VelocityVolumeExceeded`, `NetExposureExceeded`, and `Overflow`.
+  - `NonMonotonicTimestamp`, `ZeroAmount`, `BelowMinAmount`, `ExceedsMaxAmount`, `BlockedAccount`, `InvalidCountryCode`, `BlockedCountry`, `CurrencyNotAllowed`, `VelocityCountExceeded`, `VelocityVolumeExceeded`, `NetExposureExceeded`, and `Overflow`.
 - **Explicit monotonic clock:** Enforces `req.timestamp_unix >= engine.last_timestamp()` without ambient `.Clock` access.
 - **Multi-window sliding velocity tracker:** Tracks per-account count and minor-unit volume simultaneously across arbitrary `Vec<VelocityWindow>` caps (e.g. 60s burst + 3600s hourly cap), with overflow-safe expiry (`ts + window_secs <= now_unix`) and amortized O(1) queue eviction + compaction.
 - **Signed net exposure (`i64` checked arithmetic):** Tracks per-`(account_id, instrument_id)` signed exposure and verifies `|exposure + signed_delta| <= max_net_exposure_minor` via `checked_add` and `unsigned_abs()` (safe even at `i64.MIN`), permitting risk-reducing opposite-side trades/refunds while blocking exposure-increasing breaches.
@@ -36,7 +38,7 @@ blood pkg add github:blood-finance/blood-risk@v0.1.0 --name blood_risk
 ```blood
 namespace demo
 
-pub fn run_demo() -> blood_risk.RiskDecision {
+pub fn run_demo() -> blood_risk.RiskDecision fails { blood_risk.Error } {
     let policy: blood_risk.RiskPolicy = blood_risk.RiskPolicy {
         min_amount_minor: 100,
         max_amount_minor: 10_000,
@@ -49,7 +51,7 @@ pub fn run_demo() -> blood_risk.RiskDecision {
         blocked_countries: ["KP", "IR"],
         allowed_currencies: ["USD", "EUR"],
     }
-    let engine: blood_risk.RiskEngine = blood_risk.RiskEngine.new(policy)
+    let engine: blood_risk.RiskEngine = blood_risk.RiskEngine.new(policy)?
 
     let req: blood_risk.RiskCheckRequest = blood_risk.RiskCheckRequest {
         account_id: 42,
@@ -81,8 +83,8 @@ blood bench --samples 10 --min-ms 150
 
 | Benchmark | Sampled Median (`-O3`, Apple M4 Max) | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| `blood_risk.bench_evaluate_100_checks` | **4,287.8 ns/iter** | 4,314.7 ns | 1.8 MiB | Fresh engine + 100 mixed multi-window velocity, net exposure, and blocklist checks (90 approved, 10 declined; ~23.3M checks/sec) |
-| `blood_risk.bench_velocity_eviction_100` | **2,848.1 ns/iter** | 3,007.6 ns | 1.8 MiB | Fresh engine + 100 single-account checks with continuous 60s sliding-window eviction & compaction (~35.1M ops/sec) |
+| `blood_risk.bench_evaluate_100_checks` | **4,381.1 ns/iter** | 4,431.7 ns | 1.8 MiB | Fresh engine + 100 mixed multi-window velocity, net exposure, and blocklist checks (90 approved, 10 declined; ~22.8M checks/sec) |
+| `blood_risk.bench_velocity_eviction_100` | **2,994.1 ns/iter** | 3,028.8 ns | 1.8 MiB | Fresh engine + 100 single-account checks with continuous 60s sliding-window eviction & compaction (~33.4M ops/sec) |
 
 ## Contributing & Security
 

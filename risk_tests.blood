@@ -41,7 +41,7 @@ priv fn make_req(
 
 test "amount boundary checks: zero, min-1, min, max, max+1" {
     let policy: RiskPolicy = standard_policy()
-    let engine: RiskEngine = RiskEngine.new(policy)
+    let engine: RiskEngine = RiskEngine.new(policy)?
 
     // ZeroAmount (distinct from BelowMinAmount)
     let d_zero: RiskDecision = engine.evaluate_and_record(make_req(1, 10, 0, 0i64, "USD", "US", 1000))
@@ -88,7 +88,7 @@ test "amount boundary checks: zero, min-1, min, max, max+1" {
 
 test "blocklists, allowlist, monotonic clock, and full fail-closed reason collection" {
     let policy: RiskPolicy = standard_policy()
-    let engine: RiskEngine = RiskEngine.new(policy)
+    let engine: RiskEngine = RiskEngine.new(policy)?
 
     // Seed an approved event at t = 5000 so last_timestamp == 5000
     assert engine.evaluate_and_record(make_req(1, 1, 500, 500i64, "USD", "US", 5000)) == RiskDecision.Approved
@@ -140,7 +140,7 @@ test "blocklists, allowlist, monotonic clock, and full fail-closed reason collec
         blocked_countries: [],
         allowed_currencies: [],
     }
-    let strict_engine: RiskEngine = RiskEngine.new(empty_allow_policy)
+    let strict_engine: RiskEngine = RiskEngine.new(empty_allow_policy)?
     assert strict_engine.evaluate_and_record(make_req(1, 1, 10, 10i64, "USD", "US", 10))
         == RiskDecision.Declined { reasons: [RiskReason.CurrencyNotAllowed] }
     assert strict_engine.approved_count() == 0
@@ -160,7 +160,7 @@ test "sliding-window exact expiry boundary at ts + window_secs == now vs now - 1
         blocked_countries: [],
         allowed_currencies: ["USD"],
     }
-    let engine: RiskEngine = RiskEngine.new(policy)
+    let engine: RiskEngine = RiskEngine.new(policy)?
 
     // Event 1 at t = 100 (amount 600), Event 2 at t = 120 (amount 400) -> exact count=2, volume=1000
     assert engine.evaluate_and_record(make_req(7, 1, 600, 600i64, "USD", "US", 100)) == RiskDecision.Approved
@@ -205,7 +205,7 @@ test "sliding-window exact expiry boundary at ts + window_secs == now vs now - 1
     assert engine.velocity_volume(7, 60, 220) == 1_000
 }
 
-test "velocity count-only vs volume-only decline and zero-cap fail-closed" {
+test "velocity count-only vs volume-only decline" {
     let policy: RiskPolicy = RiskPolicy {
         min_amount_minor: 1,
         max_amount_minor: 10_000,
@@ -215,28 +215,17 @@ test "velocity count-only vs volume-only decline and zero-cap fail-closed" {
         blocked_countries: [],
         allowed_currencies: ["USD"],
     }
-    let engine: RiskEngine = RiskEngine.new(policy)
+    let engine: RiskEngine = RiskEngine.new(policy)?
     assert engine.evaluate_and_record(make_req(1, 1, 10, 10i64, "USD", "US", 100)) == RiskDecision.Approved
     assert engine.evaluate_and_record(make_req(1, 1, 10, 10i64, "USD", "US", 101)) == RiskDecision.Approved
     // 3rd request has tiny volume (30 <= 10_000) -> ONLY VelocityCountExceeded
     assert engine.evaluate_and_record(make_req(1, 1, 10, 10i64, "USD", "US", 102))
         == RiskDecision.Declined { reasons: [RiskReason.VelocityCountExceeded] }
 
-    // Zero max_count window fails closed immediately
-    let zero_cap_policy: RiskPolicy = RiskPolicy {
-        min_amount_minor: 1,
-        max_amount_minor: 1_000,
-        max_net_exposure_minor: 1_000,
-        windows: [VelocityWindow { window_secs: 60, max_count: 0, max_volume_minor: 0 }],
-        blocked_accounts: [],
-        blocked_countries: [],
-        allowed_currencies: ["USD"],
-    }
-    let z_engine: RiskEngine = RiskEngine.new(zero_cap_policy)
-    assert z_engine.evaluate_and_record(make_req(1, 1, 10, 10i64, "USD", "US", 10))
-        == RiskDecision.Declined {
-            reasons: [RiskReason.VelocityCountExceeded, RiskReason.VelocityVolumeExceeded],
-        }
+    // Volume-only decline on a separate account (count 2 <= 2, volume 6_000 + 5_000 > 10_000)
+    assert engine.evaluate_and_record(make_req(2, 1, 6_000, 6_000i64, "USD", "US", 103)) == RiskDecision.Approved
+    assert engine.evaluate_and_record(make_req(2, 1, 5_000, 5_000i64, "USD", "US", 104))
+        == RiskDecision.Declined { reasons: [RiskReason.VelocityVolumeExceeded] }
 }
 
 // =============================================================================
@@ -258,7 +247,7 @@ test "multi-window interaction: 60s burst expires while 3600s hourly cap retains
         blocked_countries: [],
         allowed_currencies: ["USD"],
     }
-    let engine: RiskEngine = RiskEngine.new(policy_desc)
+    let engine: RiskEngine = RiskEngine.new(policy_desc)?
 
     // Burst 1: 2 trades of 2_000 each at t=1000, t=1010 -> fills 60s burst (2/2, 4_000/4_000)
     assert engine.evaluate_and_record(make_req(42, 1, 2_000, 2_000i64, "USD", "US", 1000)) == RiskDecision.Approved
@@ -313,7 +302,7 @@ test "signed net exposure allows risk-reducing opposite-side trades and blocks b
         blocked_countries: [],
         allowed_currencies: ["USD"],
     }
-    let engine: RiskEngine = RiskEngine.new(policy)
+    let engine: RiskEngine = RiskEngine.new(policy)?
 
     // Go long +800 on (account 1, instrument 10)
     assert engine.evaluate_and_record(make_req(1, 10, 800, 800i64, "USD", "US", 10)) == RiskDecision.Approved
@@ -363,7 +352,7 @@ test "signed net exposure allows risk-reducing opposite-side trades and blocks b
 
 test "declined requests and dry-run evaluate never pollute velocity windows, exposure, or clock" {
     let policy: RiskPolicy = standard_policy()
-    let engine: RiskEngine = RiskEngine.new(policy)
+    let engine: RiskEngine = RiskEngine.new(policy)?
 
     // Dry-run evaluate of an approved request leaves everything untouched
     let dry_ok: RiskDecision = engine.evaluate(make_req(5, 1, 5_000, 5_000i64, "USD", "US", 1_000))
@@ -412,7 +401,7 @@ test "overflow safety: velocity u64 overflow, exposure i64 overflow, i64.MIN abs
         blocked_countries: [],
         allowed_currencies: ["USD"],
     }
-    let engine: RiskEngine = RiskEngine.new(huge_policy)
+    let engine: RiskEngine = RiskEngine.new(huge_policy)?
 
     // Approve near-MAX u64 volume and exact i64.MAX signed exposure
     assert engine.evaluate_and_record(make_req(1, 1, std.u64.MAX - 10, std.i64.MAX, "USD", "US", 100))
@@ -449,7 +438,7 @@ test "overflow safety: velocity u64 overflow, exposure i64 overflow, i64.MIN abs
         blocked_countries: [],
         allowed_currencies: ["USD"],
     }
-    let ts_engine: RiskEngine = RiskEngine.new(ts_policy)
+    let ts_engine: RiskEngine = RiskEngine.new(ts_policy)?
     let near_max_ts: u64 = std.u64.MAX - 10
     assert ts_engine.evaluate_and_record(make_req(3, 1, 500, 500i64, "USD", "US", near_max_ts))
         == RiskDecision.Approved
@@ -471,7 +460,7 @@ test "overflow safety: velocity u64 overflow, exposure i64 overflow, i64.MIN abs
         blocked_countries: [],
         allowed_currencies: ["USD"],
     }
-    let nm_engine: RiskEngine = RiskEngine.new(nm_policy)
+    let nm_engine: RiskEngine = RiskEngine.new(nm_policy)?
     assert nm_engine.evaluate_and_record(make_req(4, 1, half_plus, 0i64, "USD", "US", 10)) == RiskDecision.Approved
     // Move past 100s so event at t=10 expires for 100s too? No, to retain BOTH events in memory,
     // use a single 10s window where event 1 is retained because another window is 100s:
@@ -506,7 +495,7 @@ test "velocity queue eviction and exact compaction threshold (head >= 64 && head
     }
 
     // Case A: head == 63 does NOT compact (63 expired + 63 active -> len=126, head=63, then +1 pushed -> len=127)
-    let e_a: RiskEngine = RiskEngine.new(policy)
+    let e_a: RiskEngine = RiskEngine.new(policy)?
     for i in 0..63 {
         assert e_a.evaluate_and_record(make_req(1, 1, 1, 0i64, "USD", "US", 10 + i)) == RiskDecision.Approved
     }
@@ -520,7 +509,7 @@ test "velocity queue eviction and exact compaction threshold (head >= 64 && head
     assert e_a.account_velocities[0].events.len() == 127
 
     // Case B: head == 64 with len == 129 (64 * 2 = 128 < 129) does NOT compact!
-    let e_b: RiskEngine = RiskEngine.new(policy)
+    let e_b: RiskEngine = RiskEngine.new(policy)?
     for i in 0..64 {
         assert e_b.evaluate_and_record(make_req(1, 1, 1, 0i64, "USD", "US", 10 + i)) == RiskDecision.Approved
     }
@@ -534,7 +523,7 @@ test "velocity queue eviction and exact compaction threshold (head >= 64 && head
     assert e_b.account_velocities[0].events.len() == 130
 
     // Case C: head == 64 with len == 128 (64 * 2 == 128 >= 128) DOES compact!
-    let e_c: RiskEngine = RiskEngine.new(policy)
+    let e_c: RiskEngine = RiskEngine.new(policy)?
     for i in 0..64 {
         assert e_c.evaluate_and_record(make_req(1, 1, 1, 0i64, "USD", "US", 10 + i)) == RiskDecision.Approved
     }
@@ -556,8 +545,8 @@ test "velocity queue eviction and exact compaction threshold (head >= 64 && head
 
 test "deterministic replay produces identical decisions and final state" {
     let policy: RiskPolicy = standard_policy()
-    let e1: RiskEngine = RiskEngine.new(policy)
-    let e2: RiskEngine = RiskEngine.new(policy)
+    let e1: RiskEngine = RiskEngine.new(policy)?
+    let e2: RiskEngine = RiskEngine.new(policy)?
 
     let reqs: Vec<RiskCheckRequest> = [
         make_req(1, 10, 4_000, 4_000i64, "USD", "US", 1000),
@@ -589,7 +578,166 @@ test "deterministic replay produces identical decisions and final state" {
 }
 
 // =============================================================================
-// 10. Seeded Fuzz Test with Independent Reference Oracle
+// 10. Regression Tests: Fail-Closed ISO-3166 Country Codes & Policy Validation
+// =============================================================================
+
+test "regression: fail-closed ISO-3166-1 alpha-2 country validation blocks unnormalized bypasses" {
+    // Direct validator exact ASCII boundary checks ('@'=64, 'A'=65, 'Z'=90, '['=91)
+    assert is_valid_country_code("AA")
+    assert is_valid_country_code("AZ")
+    assert is_valid_country_code("ZA")
+    assert is_valid_country_code("ZZ")
+    assert is_valid_country_code("US")
+    assert is_valid_country_code("AU")
+    assert is_valid_country_code("KP")
+    assert is_valid_country_code("IR")
+
+    assert !is_valid_country_code("")
+    assert !is_valid_country_code("U")
+    assert !is_valid_country_code("USA")
+    assert !is_valid_country_code("kp")
+    assert !is_valid_country_code("Kp")
+    assert !is_valid_country_code("kP")
+    assert !is_valid_country_code("KP ")
+    assert !is_valid_country_code(" KP")
+    assert !is_valid_country_code("12")
+    assert !is_valid_country_code("@A")
+    assert !is_valid_country_code("[A")
+    assert !is_valid_country_code("A@")
+    assert !is_valid_country_code("A[")
+
+    let policy: RiskPolicy = standard_policy() // blocked_countries: ["KP", "IR"]
+    let engine: RiskEngine = RiskEngine.new(policy)?
+
+    // Unnormalized / malformed country codes MUST NEVER bypass blocked_countries -> InvalidCountryCode
+    let bad_codes: Vec<str> = ["kp", "KP ", " KP", "", "U", "USA", "12", "ir", "@A", "[A", "A@", "A["]
+    for i in 0..bad_codes.len() {
+        let d: RiskDecision = engine.evaluate_and_record(make_req(1, 1, 500, 500i64, "USD", bad_codes[i], 1000 + i))
+        assert d == RiskDecision.Declined { reasons: [RiskReason.InvalidCountryCode] }
+        assert d.has_reason(RiskReason.InvalidCountryCode)
+        assert !d.has_reason(RiskReason.BlockedCountry)
+    }
+    assert engine.approved_count() == 0
+    assert engine.last_timestamp() == 0
+
+    // Canonical blocked countries emit BlockedCountry
+    assert engine.evaluate_and_record(make_req(1, 1, 500, 500i64, "USD", "KP", 1050))
+        == RiskDecision.Declined { reasons: [RiskReason.BlockedCountry] }
+    assert engine.evaluate_and_record(make_req(1, 1, 500, 500i64, "USD", "IR", 1051))
+        == RiskDecision.Declined { reasons: [RiskReason.BlockedCountry] }
+
+    // Canonical allowed countries succeed
+    assert engine.evaluate_and_record(make_req(1, 1, 500, 500i64, "USD", "US", 1052)) == RiskDecision.Approved
+    assert engine.evaluate_and_record(make_req(1, 1, 500, 500i64, "USD", "AU", 1053)) == RiskDecision.Approved
+    assert engine.evaluate_and_record(make_req(2, 1, 500, 500i64, "USD", "AZ", 1054)) == RiskDecision.Approved
+    assert engine.evaluate_and_record(make_req(2, 1, 500, 500i64, "USD", "ZA", 1055)) == RiskDecision.Approved
+    assert engine.approved_count() == 4
+
+    // Multi-reason collection still includes InvalidCountryCode without short-circuiting other checks
+    let combo: RiskDecision = engine.evaluate(make_req(999, 1, 500, 500i64, "JPY", "kp", 1055))
+    assert combo == RiskDecision.Declined {
+        reasons: [
+            RiskReason.BlockedAccount,
+            RiskReason.InvalidCountryCode,
+            RiskReason.CurrencyNotAllowed,
+        ],
+    }
+}
+
+test "regression: RiskEngine.new and validate_policy reject degenerate policies" {
+    // 1. window_secs == 0 rejected (would otherwise immediately expire same-timestamp events)
+    let zero_window_secs: RiskPolicy = RiskPolicy {
+        min_amount_minor: 1,
+        max_amount_minor: 1_000,
+        max_net_exposure_minor: 10_000,
+        windows: [VelocityWindow { window_secs: 0, max_count: 1, max_volume_minor: 1_000 }],
+        blocked_accounts: [],
+        blocked_countries: [],
+        allowed_currencies: ["USD"],
+    }
+    assert (try validate_policy(zero_window_secs)) == .Err(Error.InvalidVelocityWindow)
+    assert (try RiskEngine.new(zero_window_secs)) is .Err(Error.InvalidVelocityWindow)
+
+    // 2. max_count == 0 rejected
+    let zero_max_count: RiskPolicy = RiskPolicy {
+        min_amount_minor: 1,
+        max_amount_minor: 1_000,
+        max_net_exposure_minor: 10_000,
+        windows: [VelocityWindow { window_secs: 60, max_count: 0, max_volume_minor: 1_000 }],
+        blocked_accounts: [],
+        blocked_countries: [],
+        allowed_currencies: ["USD"],
+    }
+    assert (try validate_policy(zero_max_count)) == .Err(Error.InvalidVelocityWindow)
+    assert (try RiskEngine.new(zero_max_count)) is .Err(Error.InvalidVelocityWindow)
+
+    // 3. max_volume_minor == 0 rejected
+    let zero_max_vol: RiskPolicy = RiskPolicy {
+        min_amount_minor: 1,
+        max_amount_minor: 1_000,
+        max_net_exposure_minor: 10_000,
+        windows: [VelocityWindow { window_secs: 60, max_count: 1, max_volume_minor: 0 }],
+        blocked_accounts: [],
+        blocked_countries: [],
+        allowed_currencies: ["USD"],
+    }
+    assert (try validate_policy(zero_max_vol)) == .Err(Error.InvalidVelocityWindow)
+    assert (try RiskEngine.new(zero_max_vol)) is .Err(Error.InvalidVelocityWindow)
+
+    // 4. min_amount_minor > max_amount_minor rejected
+    let inverted_bounds: RiskPolicy = RiskPolicy {
+        min_amount_minor: 101,
+        max_amount_minor: 100,
+        max_net_exposure_minor: 10_000,
+        windows: [],
+        blocked_accounts: [],
+        blocked_countries: [],
+        allowed_currencies: ["USD"],
+    }
+    assert (try validate_policy(inverted_bounds)) == .Err(Error.InvalidAmountBounds)
+    assert (try RiskEngine.new(inverted_bounds)) is .Err(Error.InvalidAmountBounds)
+
+    // 5. Unnormalized / malformed blocked_countries rejected
+    let bad_policy_countries: Vec<str> = ["kp", "KP ", "", "USA", "12", "@A", "[A", "A@", "A["]
+    for i in 0..bad_policy_countries.len() {
+        let bad_cc: RiskPolicy = RiskPolicy {
+            min_amount_minor: 1,
+            max_amount_minor: 1_000,
+            max_net_exposure_minor: 10_000,
+            windows: [],
+            blocked_accounts: [],
+            blocked_countries: ["KP", bad_policy_countries[i].clone()],
+            allowed_currencies: ["USD"],
+        }
+        assert (try validate_policy(bad_cc)) == .Err(Error.InvalidCountryCode)
+        assert (try RiskEngine.new(bad_cc)) is .Err(Error.InvalidCountryCode)
+    }
+
+    // 6. Exact valid boundaries accepted: min == max (100 == 100), window (1, 1, 100), canonical codes
+    let exact_boundary_policy: RiskPolicy = RiskPolicy {
+        min_amount_minor: 100,
+        max_amount_minor: 100,
+        max_net_exposure_minor: 1_000,
+        windows: [VelocityWindow { window_secs: 1, max_count: 1, max_volume_minor: 100 }],
+        blocked_accounts: [],
+        blocked_countries: ["AZ", "ZA", "KP", "IR"],
+        allowed_currencies: ["USD"],
+    }
+    validate_policy(exact_boundary_policy)?
+    let b_engine: RiskEngine = RiskEngine.new(exact_boundary_policy)?
+
+    // First request at t=1000 succeeds; second request at the exact same timestamp t=1000 MUST fail
+    assert b_engine.evaluate_and_record(make_req(1, 1, 100, 100i64, "USD", "US", 1000)) == RiskDecision.Approved
+    assert b_engine.evaluate_and_record(make_req(1, 1, 100, 100i64, "USD", "US", 1000))
+        == RiskDecision.Declined {
+            reasons: [RiskReason.VelocityCountExceeded, RiskReason.VelocityVolumeExceeded],
+        }
+    // At t=1001 (1000 + 1 <= 1001), the 1s window has expired and next request is approved
+    assert b_engine.evaluate_and_record(make_req(1, 1, 100, 100i64, "USD", "US", 1001)) == RiskDecision.Approved
+}
+
+// =============================================================================
+// 11. Seeded Fuzz Test with Independent Reference Oracle
 // =============================================================================
 
 @derive(Copy)
@@ -614,8 +762,16 @@ priv fn pick_country(v: u64) -> str {
         1 => "DE"
         2 => "GB"
         3 => "KP"
-        _ => "IR"
+        4 => "IR"
+        5 => "kp"
+        6 => "KP "
+        _ => ""
     }
+}
+
+priv fn oracle_valid_country(code: str) -> bool {
+    let b: [u8] = code
+    b.len() == 2 && b[0] >= 65u8 && b[0] <= 90u8 && b[1] >= 65u8 && b[1] <= 90u8
 }
 
 priv fn oracle_evaluate(
@@ -642,7 +798,9 @@ priv fn oracle_evaluate(
     if policy.blocked_accounts.contains(req.account_id) {
         reasons.push(RiskReason.BlockedAccount)
     }
-    if policy.blocked_countries.contains(req.country) {
+    if !oracle_valid_country(req.country) {
+        reasons.push(RiskReason.InvalidCountryCode)
+    } else if policy.blocked_countries.contains(req.country) {
         reasons.push(RiskReason.BlockedCountry)
     }
     if !policy.allowed_currencies.contains(req.currency) {
@@ -736,8 +894,8 @@ test "seeded fuzz: randomized risk checks match independent oracle and preserve 
         allowed_currencies: ["USD", "EUR", "GBP"],
     }
 
-    let engine: RiskEngine = RiskEngine.new(policy)
-    let replay: RiskEngine = RiskEngine.new(policy)
+    let engine: RiskEngine = RiskEngine.new(policy)?
+    let replay: RiskEngine = RiskEngine.new(policy)?
     let oracle_events: Vec<OracleEvent> = []
     let oracle_exposures: Map<ExposureKey, i64> = Map.new()
     let oracle_last_ts: u64 = 0
@@ -757,7 +915,7 @@ test "seeded fuzz: randomized risk checks match independent oracle and preserve 
         let delta_mag: i64 = amount.to_i64()
         let delta: i64 = if neg { 0i64 - delta_mag } else { delta_mag }
         let currency: str = pick_currency(t.pick(4))
-        let country: str = pick_country(t.pick(5))
+        let country: str = pick_country(t.pick(8))
 
         // Mostly advance clock, occasionally emit a non-monotonic timestamp
         let ts: u64 = if t.pick(8) == 0 && oracle_last_ts > 0 {

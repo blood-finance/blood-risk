@@ -17,25 +17,28 @@ pub fn bench_evaluate_100_checks(mut b: std.perf.Bencher) -> u64 {
     }
     let total_approved: u64 = 0
     while b.step() {
-        let engine: RiskEngine = RiskEngine.new(policy)
-        for i in 0..100 {
-            let acct: u64 = if i % 10 == 9 { 999 } else { (i % 5) + 1 }
-            let inst: u64 = (i % 4) + 1
-            let amt: u64 = 500 + (i % 10) * 100
-            let delta: i64 = if i % 3 == 0 { 0i64 - amt.to_i64() } else { amt.to_i64() }
-            let req: RiskCheckRequest = RiskCheckRequest {
-                account_id: acct,
-                instrument_id: inst,
-                amount_minor: amt,
-                signed_delta: delta,
-                currency: "USD",
-                country: "US",
-                timestamp_unix: 10_000 + i * 2,
+        let engine_res: Result<RiskEngine, Error> = try RiskEngine.new(policy)
+        assert engine_res is .Ok(_)
+        if engine_res is .Ok(engine) {
+            for i in 0..100 {
+                let acct: u64 = if i % 10 == 9 { 999 } else { (i % 5) + 1 }
+                let inst: u64 = (i % 4) + 1
+                let amt: u64 = 500 + (i % 10) * 100
+                let delta: i64 = if i % 3 == 0 { 0i64 - amt.to_i64() } else { amt.to_i64() }
+                let req: RiskCheckRequest = RiskCheckRequest {
+                    account_id: acct,
+                    instrument_id: inst,
+                    amount_minor: amt,
+                    signed_delta: delta,
+                    currency: "USD",
+                    country: "US",
+                    timestamp_unix: 10_000 + i * 2,
+                }
+                let _ = engine.evaluate_and_record(req)
             }
-            let _ = engine.evaluate_and_record(req)
+            assert engine.approved_count() == 90
+            total_approved += engine.approved_count()
         }
-        assert engine.approved_count() == 90
-        total_approved += engine.approved_count()
     }
     total_approved.black_box()
 }
@@ -54,24 +57,27 @@ pub fn bench_velocity_eviction_100(mut b: std.perf.Bencher) -> u64 {
     }
     let total_approved: u64 = 0
     while b.step() {
-        let engine: RiskEngine = RiskEngine.new(policy)
-        for i in 0..100 {
-            let delta: i64 = if i % 2 == 0 { 1_000i64 } else { -1_000i64 }
-            let req: RiskCheckRequest = RiskCheckRequest {
-                account_id: 1,
-                instrument_id: 1,
-                amount_minor: 1_000,
-                signed_delta: delta,
-                currency: "USD",
-                country: "US",
-                timestamp_unix: 1_000 + i * 5,
+        let engine_res: Result<RiskEngine, Error> = try RiskEngine.new(policy)
+        assert engine_res is .Ok(_)
+        if engine_res is .Ok(engine) {
+            for i in 0..100 {
+                let delta: i64 = if i % 2 == 0 { 1_000i64 } else { -1_000i64 }
+                let req: RiskCheckRequest = RiskCheckRequest {
+                    account_id: 1,
+                    instrument_id: 1,
+                    amount_minor: 1_000,
+                    signed_delta: delta,
+                    currency: "USD",
+                    country: "US",
+                    timestamp_unix: 1_000 + i * 5,
+                }
+                let d: RiskDecision = engine.evaluate_and_record(req)
+                assert d.is_approved()
             }
-            let d: RiskDecision = engine.evaluate_and_record(req)
-            assert d.is_approved()
+            assert engine.approved_count() == 100
+            assert engine.retained_velocity_events(1) == 12
+            total_approved += engine.approved_count()
         }
-        assert engine.approved_count() == 100
-        assert engine.retained_velocity_events(1) == 12
-        total_approved += engine.approved_count()
     }
     total_approved.black_box()
 }

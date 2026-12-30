@@ -1,8 +1,17 @@
 namespace blood_risk
 
+/// Recoverable policy validation errors returned by [`validate_policy`] and [`RiskEngine.new`].
+@derive(Copy, Eq, Hash, Show)
+pub enum Error {
+    InvalidAmountBounds
+    InvalidVelocityWindow
+    InvalidCountryCode
+}
+
 /// Sliding-window velocity limit enforcing both transaction count and cumulative minor-unit volume
 /// over the half-open trailing window `(now_unix - window_secs, now_unix]`.
 ///
+/// All fields (`window_secs`, `max_count`, `max_volume_minor`) must be strictly positive (`>= 1`).
 /// An event recorded at `ts` expires once `ts + window_secs <= now_unix` (checked without underflow
 /// or overflow).
 @derive(Copy, Eq, Hash, Show)
@@ -15,11 +24,13 @@ pub struct VelocityWindow {
 /// Immutable fail-closed risk policy enforced by [`RiskEngine`].
 ///
 /// - `min_amount_minor` / `max_amount_minor`: inclusive bounds for positive request amounts
-///   (`0` always triggers `RiskReason.ZeroAmount`).
+///   (`min_amount_minor <= max_amount_minor`; `0` always triggers `RiskReason.ZeroAmount`).
 /// - `max_net_exposure_minor`: maximum allowed absolute signed net exposure `|exposure + signed_delta|`
 ///   per `(account_id, instrument_id)`.
-/// - `windows`: zero or more sliding-window velocity caps evaluated simultaneously per `account_id`.
-/// - `blocked_accounts` / `blocked_countries`: blocklists checked on every request without short-circuiting.
+/// - `windows`: zero or more sliding-window velocity caps evaluated simultaneously per `account_id`
+///   (each window must have `window_secs >= 1`, `max_count >= 1`, and `max_volume_minor >= 1`).
+/// - `blocked_accounts` / `blocked_countries`: blocklists checked on every request without short-circuiting;
+///   every entry in `blocked_countries` must be a canonical ISO-3166-1 alpha-2 code (`"A".."Z"`, length 2).
 /// - `allowed_currencies`: fail-closed allowlist (an empty allowlist declines every currency).
 @derive(Eq, Show)
 pub struct RiskPolicy {
@@ -32,6 +43,47 @@ pub struct RiskPolicy {
     pub allowed_currencies: Vec<str>
 }
 
+/// Returns `true` when `code` is a canonical ISO-3166-1 alpha-2 country code:
+/// exactly 2 uppercase ASCII letters (`'A'..='Z'`).
+pub fn is_valid_country_code(code: str) -> bool {
+    let bytes: [u8] = code
+    if bytes.len() != 2 {
+        return false
+    }
+    for i in 0..2 {
+        let ch: u8 = bytes[i]
+        if ch < 'A' || ch > 'Z' {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a [`RiskPolicy`] before constructing a [`RiskEngine`].
+///
+/// Rejects:
+/// - `min_amount_minor > max_amount_minor` (`Error.InvalidAmountBounds`)
+/// - any [`VelocityWindow`] with `window_secs == 0`, `max_count == 0`, or `max_volume_minor == 0`
+///   (`Error.InvalidVelocityWindow`)
+/// - any `blocked_countries` entry that is not a canonical ISO-3166-1 alpha-2 code
+///   (`Error.InvalidCountryCode`)
+pub fn validate_policy(policy: RiskPolicy) fails { Error } {
+    if policy.min_amount_minor > policy.max_amount_minor {
+        fail Error.InvalidAmountBounds
+    }
+    for i in 0..policy.windows.len() {
+        let w: VelocityWindow = policy.windows[i]
+        if w.window_secs == 0 || w.max_count == 0 || w.max_volume_minor == 0 {
+            fail Error.InvalidVelocityWindow
+        }
+    }
+    for i in 0..policy.blocked_countries.len() {
+        if !is_valid_country_code(policy.blocked_countries[i]) {
+            fail Error.InvalidCountryCode
+        }
+    }
+}
+
 /// Deterministic failure reason emitted when a risk check is declined.
 @derive(Copy, Eq, Hash, Show)
 pub enum RiskReason {
@@ -39,6 +91,7 @@ pub enum RiskReason {
     BelowMinAmount
     ExceedsMaxAmount
     BlockedAccount
+    InvalidCountryCode
     BlockedCountry
     CurrencyNotAllowed
     VelocityCountExceeded
